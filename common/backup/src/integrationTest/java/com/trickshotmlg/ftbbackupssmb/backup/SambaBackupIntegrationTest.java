@@ -1,0 +1,70 @@
+package com.trickshotmlg.ftbbackupssmb.backup;
+
+import com.trickshotmlg.ftbbackupssmb.archival.*;
+import com.trickshotmlg.ftbbackupssmb.smb.*;
+import com.trickshotmlg.ftbbackupssmb.storage.*;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.utility.DockerImageName;
+import java.nio.file.*;
+import java.security.MessageDigest;
+import java.time.Duration;
+import java.util.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+/** Complete orchestration checks against an isolated Samba share. */
+class SambaBackupIntegrationTest {
+    private static final String USER="backup_test",PASSWORD="test-only-password",SHARE="backups";
+    @SuppressWarnings("resource")
+    private static final GenericContainer<?> SAMBA=new GenericContainer<>(DockerImageName.parse("ghcr.io/dockur/samba:4.23.10@sha256:d8d025664cf6c39bc727309830b71475fdff83499e1eb75f16849cf2c5526cb3"))
+            .withExposedPorts(445).withEnv("NAME",SHARE).withEnv("USER",USER).withEnv("PASS",PASSWORD);
+    @TempDir Path temp;
+    @BeforeAll static void start(){SAMBA.start();}
+    @AfterAll static void stop(){SAMBA.stop();}
+
+    private SmbStorage storage() throws Exception {return new SmbStorage(new SmbConfiguration(SAMBA.getHost(),SAMBA.getMappedPort(445),SHARE,RemotePath.of("orchestration"),USER,PASSWORD,"",Duration.ofSeconds(5),Duration.ofSeconds(15),false,false));}
+    private ArchiveManifest createSource() throws Exception {
+        Path root=Files.createDirectories(temp.resolve(UUID.randomUUID().toString()));Path nested=Files.createDirectories(root.resolve("sub"));
+        Path unicode=Files.writeString(nested.resolve("世界.txt"),"world data");Path empty=Files.createFile(root.resolve("empty"));Files.createDirectory(root.resolve("empty-dir"));
+        byte[] data=new byte[2*1024*1024+31];new Random(17).nextBytes(data);Path binary=Files.write(nested.resolve("binary.bin"),data);
+        return ArchiveManifest.of(List.of(ArchiveEntry.directory(root,"world"),ArchiveEntry.directory(nested,"world/sub"),ArchiveEntry.directory(root.resolve("empty-dir"),"world/empty-dir"),ArchiveEntry.file(unicode,"world/sub/世界.txt"),ArchiveEntry.file(empty,"world/empty"),ArchiveEntry.file(binary,"world/sub/binary.bin")));
+    }
+
+    @Test void streamsBackupVerifiesRemoteAndRestoresSourceTree() throws Exception {
+        ArchiveManifest manifest=createSource();Path source=manifest.entries().stream().filter(e->e.name().endsWith("binary.bin")).findFirst().orElseThrow().source().getParent().getParent();
+        try(SmbStorage storage=storage()) {
+            BackupService service=new BackupService(storage);RemotePath target=RemotePath.of("direct.zip");BackupResult result=service.create(manifest,target,BackupOptions.defaults(),null);
+            assertEquals(VerificationPolicy.SHA256,result.verification());assertTrue(storage.exists(target));assertTrue(storage.list(RemotePath.of("")).stream().noneMatch(item->item.path().toString().endsWith(".part")));
+            Path restore=temp.resolve("direct-restore");service.restore(target,restore,new RestoreOptions(false,ExtractionLimits.defaults(),temp,result.archiveResult().archiveBytes(),result.sha256()),null);
+            assertTreeEquals(source,restore.resolve("world"));
+        }
+    }
+
+    @Test void replicatesLocalArchiveWithoutMutatingIt() throws Exception {
+        ArchiveManifest manifest=createSource();Path archive=temp.resolve("local.zip");ZipArchives.create(manifest,archive,6,null);byte[] original=Files.readAllBytes(archive);
+        try(SmbStorage storage=storage()) {
+            BackupResult result=new BackupService(storage).replicate(archive,RemotePath.of("replicated.zip"),BackupOptions.defaults(),null);
+            assertArrayEquals(original,Files.readAllBytes(archive));Path restore=temp.resolve("replicated-restore");
+            new BackupService(storage).restore(result.archive(),restore,new RestoreOptions(false,ExtractionLimits.defaults(),temp,null,result.sha256()),null);
+            Path source=manifest.entries().stream().filter(e->e.name().endsWith("binary.bin")).findFirst().orElseThrow().source().getParent().getParent();assertTreeEquals(source,restore.resolve("world"));
+        }
+    }
+
+    @Test void existingRemoteBackupSurvivesRejectedCollision() throws Exception {
+        try(SmbStorage storage=storage()) {
+            RemotePath target=RemotePath.of("collision.zip");try(var out=storage.openOutput(target)){out.write("existing".getBytes());}
+            assertThrows(StorageException.class,()->new BackupService(storage).create(ArchiveManifest.empty(),target,BackupOptions.defaults(),null));
+            try(var in=storage.openInput(target)){assertArrayEquals("existing".getBytes(),in.readAllBytes());}
+        }
+    }
+
+    private static void assertTreeEquals(Path source,Path restored)throws Exception {
+        try(var walk=Files.walk(source)) {
+            for(Path path:walk.toList()) {Path rel=source.relativize(path),actual=restored.resolve(rel.toString());assertTrue(Files.exists(actual),rel.toString());
+                if(Files.isRegularFile(path))assertArrayEquals(hash(Files.readAllBytes(path)),hash(Files.readAllBytes(actual)),rel.toString());
+                else assertTrue(Files.isDirectory(actual),rel.toString());}
+        }
+    }
+    private static byte[] hash(byte[] bytes)throws Exception{return MessageDigest.getInstance("SHA-256").digest(bytes);}
+}
