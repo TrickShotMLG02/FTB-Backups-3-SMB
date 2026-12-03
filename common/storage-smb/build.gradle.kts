@@ -1,4 +1,4 @@
-plugins { `java-library` }
+plugins { `java-library`; jacoco }
 
 group = rootProject.group
 version = rootProject.version
@@ -6,6 +6,8 @@ repositories { mavenCentral() }
 java.toolchain.languageVersion.set(JavaLanguageVersion.of(21))
 
 val integrationTest by sourceSets.creating
+integrationTest.compileClasspath += sourceSets.main.get().output
+integrationTest.runtimeClasspath += sourceSets.main.get().output
 configurations[integrationTest.implementationConfigurationName].extendsFrom(configurations.testImplementation.get())
 configurations[integrationTest.runtimeOnlyConfigurationName].extendsFrom(configurations.testRuntimeOnly.get())
 
@@ -24,5 +26,14 @@ tasks.register<Test>("integrationTest") {
     testClassesDirs = integrationTest.output.classesDirs
     classpath = integrationTest.runtimeClasspath
     useJUnitPlatform()
+    failOnNoDiscoveredTests = true
 }
 tasks.test { useJUnitPlatform() }
+
+tasks.jacocoTestReport { dependsOn(tasks.test); reports { xml.required.set(true); html.required.set(true) } }
+tasks.register<JacocoReport>("jacocoIntegrationTestReport") {
+    dependsOn("integrationTest")
+    executionData(fileTree(layout.buildDirectory).include("jacoco/integrationTest.exec"))
+    sourceSets(sourceSets.main.get())
+    reports { xml.required.set(true); html.required.set(true) }
+}

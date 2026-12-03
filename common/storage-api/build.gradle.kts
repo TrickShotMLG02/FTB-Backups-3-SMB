@@ -1,4 +1,4 @@
-plugins { `java-library` }
+plugins { `java-library`; jacoco }
 
 group = rootProject.group
 version = rootProject.version
@@ -11,3 +11,4 @@ dependencies {
     testRuntimeOnly(libs.junit.launcher)
 }
 tasks.test { useJUnitPlatform() }
+tasks.jacocoTestReport { dependsOn(tasks.test); reports { xml.required.set(true); html.required.set(true) } }

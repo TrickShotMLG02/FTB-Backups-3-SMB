@@ -10,6 +10,8 @@ import com.hierynomus.smbj.connection.Connection;
 import com.hierynomus.smbj.session.Session;
 import com.hierynomus.smbj.share.DiskShare;
 import com.hierynomus.smbj.share.File;
+import com.hierynomus.mssmb2.SMBApiException;
+import com.hierynomus.mserref.NtStatus;
 import com.hierynomus.mssmb2.SMB2CreateOptions;
 import com.hierynomus.msfscc.FileAttributes;
 import com.trickshotmlg.ftbbackupssmb.storage.*;
@@ -17,6 +19,9 @@ import java.io.*;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import javax.net.SocketFactory;
+import java.net.Socket;
+import java.net.InetSocketAddress;
 import static java.util.EnumSet.of;
 import static com.hierynomus.msdtyp.AccessMask.*;
 import static com.hierynomus.mssmb2.SMB2ShareAccess.ALL;
@@ -39,7 +44,8 @@ public final class SmbStorage implements Storage {
                 .withSigningRequired(config.signingRequired())
                 .withEncryptData(config.encryptionRequired())
                 .withTimeout(config.readTimeout().toMillis(), TimeUnit.MILLISECONDS)
-                .withSoTimeout(config.readTimeout().toMillis(), TimeUnit.MILLISECONDS).build();
+                .withSoTimeout(config.readTimeout().toMillis(), TimeUnit.MILLISECONDS)
+                .withSocketFactory(new TimedSocketFactory(config.connectTimeout().toMillis())).build();
         SMBClient c = new SMBClient(smbConfig); Connection conn = null; Session sess = null;
         try {
             conn = c.connect(config.host(), config.port());
@@ -54,9 +60,33 @@ public final class SmbStorage implements Storage {
     }
 
     private static void closeQuietly(AutoCloseable closeable) { if (closeable != null) try { closeable.close(); } catch (Exception ignored) { } }
+    private static final class TimedSocketFactory extends SocketFactory {
+        private final long timeoutMillis;
+        TimedSocketFactory(long timeoutMillis) { this.timeoutMillis=timeoutMillis; }
+        @Override public Socket createSocket(String host,int port) throws IOException { Socket socket=new Socket(); socket.connect(new InetSocketAddress(host,port),Math.toIntExact(Math.min(timeoutMillis,Integer.MAX_VALUE))); return socket; }
+        @Override public Socket createSocket() { return new Socket(); }
+        @Override public Socket createSocket(String host,int port,java.net.InetAddress local,int localPort) throws IOException { Socket socket=new Socket(); socket.bind(new InetSocketAddress(local,localPort)); socket.connect(new InetSocketAddress(host,port),Math.toIntExact(Math.min(timeoutMillis,Integer.MAX_VALUE))); return socket; }
+        @Override public Socket createSocket(java.net.InetAddress host,int port) throws IOException { return createSocket(host.getHostAddress(),port); }
+        @Override public Socket createSocket(java.net.InetAddress host,int port,java.net.InetAddress local,int localPort) throws IOException { return createSocket(host.getHostAddress(),port,local,localPort); }
+    }
     private void checkOpen() throws StorageException { if (closed) throw new StorageException("Storage is closed"); }
+    static StorageException failure(String action, Exception e) {
+        StorageException.Kind kind=StorageException.Kind.OTHER;
+        if(e instanceof java.net.SocketTimeoutException) kind=StorageException.Kind.TIMEOUT;
+        else if(e instanceof java.net.ConnectException || e instanceof java.net.UnknownHostException || e instanceof java.io.IOException) kind=StorageException.Kind.CONNECTION_FAILED;
+        if(e instanceof SMBApiException smb) {
+            long status=smb.getStatus().getValue();
+            if(status==NtStatus.STATUS_OBJECT_NAME_NOT_FOUND.getValue() || status==NtStatus.STATUS_OBJECT_PATH_NOT_FOUND.getValue()) kind=StorageException.Kind.NOT_FOUND;
+            else if(status==NtStatus.STATUS_OBJECT_NAME_COLLISION.getValue()) kind=StorageException.Kind.ALREADY_EXISTS;
+            else if(status==NtStatus.STATUS_ACCESS_DENIED.getValue()) kind=StorageException.Kind.PERMISSION_DENIED;
+            else if(status==NtStatus.STATUS_LOGON_FAILURE.getValue()) kind=StorageException.Kind.AUTHENTICATION_FAILED;
+            else if(status==NtStatus.STATUS_NOT_A_DIRECTORY.getValue() || status==NtStatus.STATUS_FILE_IS_A_DIRECTORY.getValue()) kind=StorageException.Kind.INVALID_OPERATION;
+        }
+        return new StorageException(kind, "SMB operation failed: "+action, e);
+    }
     private String path(RemotePath p) {
         Objects.requireNonNull(p); if (p.isRoot()) return config.directory().toString().replace('/', '\\');
+        for(String segment:p.segments()) if(segment.endsWith(".") || segment.endsWith(" ") || segment.matches("(?i)CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]")) throw new IllegalArgumentException("Invalid SMB path component");
         String base = config.directory().toString();
         return (base.isEmpty() ? "" : base + "\\") + p.toString().replace('/', '\\');
     }
@@ -66,11 +96,12 @@ public final class SmbStorage implements Storage {
             return new FilterInputStream(f.getInputStream()) { @Override public void close() throws IOException { try { super.close(); } finally { f.close(); } } };
         } catch (Exception e) { throw new StorageException("Unable to open remote file", e); }
     }
-    @Override public OutputStream openOutput(RemotePath p) throws StorageException {
+    @Override public OutputStream openOutput(RemotePath p) throws StorageException { return openOutput(p,false); }
+    @Override public OutputStream openOutput(RemotePath p, boolean overwrite) throws StorageException {
         checkOpen();
-        try { File f=share.openFile(path(p), of(FILE_WRITE_DATA, FILE_WRITE_ATTRIBUTES, FILE_READ_ATTRIBUTES, SYNCHRONIZE), of(FILE_ATTRIBUTE_NORMAL), ALL, FILE_OVERWRITE_IF, null);
+        try { File f=share.openFile(path(p), of(FILE_WRITE_DATA, FILE_WRITE_ATTRIBUTES, FILE_READ_ATTRIBUTES, SYNCHRONIZE), of(FILE_ATTRIBUTE_NORMAL), ALL, overwrite?FILE_OVERWRITE_IF:FILE_CREATE, null);
             return new FilterOutputStream(f.getOutputStream()) { @Override public void close() throws IOException { try { super.close(); } finally { f.close(); } } };
-        } catch (Exception e) { throw new StorageException("Unable to open remote output", e); }
+        } catch (Exception e) { throw failure("open output",e); }
     }
     @Override public boolean exists(RemotePath p) throws StorageException { return metadata(p).isPresent(); }
     @Override public Optional<FileMetadata> metadata(RemotePath p) throws StorageException {
@@ -78,21 +109,22 @@ public final class SmbStorage implements Storage {
         try { var info=share.getFileInformation(path(p)); long size=info.getStandardInformation().getEndOfFile();
             long attrs=info.getBasicInformation().getFileAttributes();
             return Optional.of(new FileMetadata(p, (attrs & 0x10) != 0, size, info.getBasicInformation().getLastWriteTime().toInstant()));
-        } catch (Exception e) { return Optional.empty(); }
+        } catch (Exception e) { if(e instanceof SMBApiException smb && (smb.getStatusCode()==NtStatus.STATUS_OBJECT_NAME_NOT_FOUND.getValue() || smb.getStatusCode()==NtStatus.STATUS_OBJECT_PATH_NOT_FOUND.getValue())) return Optional.empty(); throw failure("read metadata",e); }
     }
     @Override public List<FileMetadata> list(RemotePath p) throws StorageException {
         checkOpen(); try { List<FileMetadata> out=new ArrayList<>(); for (var item:share.list(path(p))) {
             String name=item.getFileName(); if (name.equals(".")||name.equals("..")) continue;
             RemotePath child=RemotePath.of(p.isRoot()?name:p+"/"+name); out.add(new FileMetadata(child,false,item.getEndOfFile(),null)); }
             return List.copyOf(out);
-        } catch (Exception e) { throw new StorageException("Unable to list remote directory",e); }
+        } catch (Exception e) { throw failure("list directory",e); }
     }
     @Override public void createDirectories(RemotePath p) throws StorageException { checkOpen(); String cur=config.directory().toString();
         try { for(String s:p.segments()) { cur=cur.isEmpty()?s:cur+"\\"+s; if(!share.folderExists(cur)) share.mkdir(cur); } }
-        catch(Exception e){throw new StorageException("Unable to create remote directory",e);} }
-    @Override public void delete(RemotePath p) throws StorageException { checkOpen(); try { if(share.folderExists(path(p))) share.rmdir(path(p),false); else share.rm(path(p)); } catch(Exception e){throw new StorageException("Unable to delete remote path",e);} }
-    @Override public void move(RemotePath s, RemotePath t) throws StorageException { checkOpen(); if(exists(t)) throw new StorageException("Destination already exists");
-        try(File f=share.openFile(path(s),of(FILE_WRITE_ATTRIBUTES),null,ALL,FILE_OPEN,null)){f.rename(path(t),false);} catch(Exception e){throw new StorageException("Unable to move remote file",e);} }
+        catch(Exception e){throw failure("create directories",e);} }
+    @Override public void delete(RemotePath p) throws StorageException { checkOpen(); if(p.isRoot()) throw new StorageException(StorageException.Kind.INVALID_OPERATION,"Cannot delete the storage root",null); try { if(share.folderExists(path(p))) share.rmdir(path(p),false); else share.rm(path(p)); } catch(Exception e){throw failure("delete path",e);} }
+    @Override public void move(RemotePath s, RemotePath t) throws StorageException { move(s,t,false); }
+    @Override public void move(RemotePath s, RemotePath t, boolean overwrite) throws StorageException { checkOpen(); if(s.isRoot()||t.isRoot()) throw new StorageException(StorageException.Kind.INVALID_OPERATION,"Cannot move the storage root",null);
+        try(File f=share.openFile(path(s),of(FILE_WRITE_ATTRIBUTES),null,ALL,FILE_OPEN,null)){f.rename(path(t),overwrite);} catch(Exception e){throw failure("move path",e);} }
     @Override public void close() throws StorageException { if(closed)return; closed=true; Exception failure=null;
         try { share.close(); } catch(Exception e){failure=e;} try{session.close();}catch(Exception e){if(failure==null)failure=e;}
         try{connection.close();}catch(Exception e){if(failure==null)failure=e;} try{client.close();}catch(Exception e){if(failure==null)failure=e;}
