@@ -25,7 +25,7 @@ class SmbStorageIntegrationTest {
     @Test void streamsPreserveBinaryContentAndMetadata() throws Exception {
         byte[] expected=new byte[3*1024*1024+17]; new java.util.Random(943).nextBytes(expected);
         try(SmbStorage storage=open()) {
-            RemotePath target=RemotePath.of("nested/世界.bin"); storage.createDirectories(RemotePath.of("nested"));
+            RemotePath target=RemotePath.of("nested/\u4e16\u754c.bin"); storage.createDirectories(RemotePath.of("nested"));
             try(var out=storage.openOutput(target)) { for(int i=0;i<expected.length;i+=4093) out.write(expected,i,Math.min(4093,expected.length-i)); }
             assertTrue(storage.exists(target)); assertEquals(expected.length,storage.metadata(target).orElseThrow().size());
             byte[] actual; try(var in=storage.openInput(target)) { actual=in.readAllBytes(); }
@@ -39,6 +39,31 @@ class SmbStorageIntegrationTest {
         assertTrue(storage.metadata(RemotePath.of("missing")).isEmpty());
         storage.close(); storage.close();
         assertThrows(Exception.class,()->storage.exists(RemotePath.of("missing")));
+    }
+
+    @Test void overwriteMoveDeleteAndEmptyFiles() throws Exception {
+        try(SmbStorage storage=open()) {
+            String id=java.util.UUID.randomUUID().toString();
+            RemotePath dir=RemotePath.of(id+"/nested"), source=RemotePath.of(id+"/empty"), target=RemotePath.of(id+"/nested/final");
+            storage.createDirectories(dir);
+            assertTrue(storage.list(RemotePath.of(id)).stream().anyMatch(item -> item.directory()));
+            try(var out=storage.openOutput(source)){ }
+            assertEquals(0,storage.metadata(source).orElseThrow().size());
+            assertThrows(Exception.class,()->storage.openOutput(source));
+            try(var out=storage.openOutput(source,true)){out.write(new byte[]{1,2,3});}
+            storage.move(source,target);
+            assertTrue(storage.exists(target)); assertFalse(storage.exists(source));
+            try(var out=storage.openOutput(source)){out.write(7);}
+            assertThrows(Exception.class,()->storage.move(target,source));
+            storage.move(target,source,true);
+            assertEquals(3,storage.metadata(source).orElseThrow().size());
+            storage.delete(source); assertFalse(storage.exists(source));
+        }
+    }
+
+    @Test void wrongUsernameAndMissingShareAreRejected() {
+        assertThrows(Exception.class,()->new SmbStorage(new SmbConfiguration(SAMBA.getHost(),SAMBA.getMappedPort(445),SHARE,RemotePath.of(""),"no_such_user",PASSWORD,"",Duration.ofSeconds(3),Duration.ofSeconds(5),false,false)));
+        assertThrows(Exception.class,()->new SmbStorage(new SmbConfiguration(SAMBA.getHost(),SAMBA.getMappedPort(445),"missing",RemotePath.of(""),USER,PASSWORD,"",Duration.ofSeconds(3),Duration.ofSeconds(5),false,false)));
     }
 
     @Test void rejectsBadCredentials() {
