@@ -1,6 +1,9 @@
 [versions]
 neoforge-moddev = "2.0.78"
 junit = "5.11.4"
+smbj = "0.15.0"
+testcontainers = "1.20.4"
+testcontainers-junit = "1.20.4"
 
 [plugins]
 neoforge-moddev = { id = "net.neoforged.moddev", version.ref = "neoforge-moddev" }
@@ -9,3 +12,6 @@ neoforge-moddev = { id = "net.neoforged.moddev", version.ref = "neoforge-moddev"
 junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
 junit-jupiter = { module = "org.junit.jupiter:junit-jupiter" }
 junit-launcher = { module = "org.junit.platform:junit-platform-launcher" }
+smbj = { module = "com.hierynomus:smbj", version.ref = "smbj" }
+testcontainers = { module = "org.testcontainers:testcontainers", version.ref = "testcontainers" }
+testcontainers-junit = { module = "org.testcontainers:junit-jupiter", version.ref = "testcontainers-junit" }

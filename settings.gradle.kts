@@ -7,3 +7,4 @@ pluginManagement {
 
 rootProject.name = "FTBBackupsSMB"
 include(":platforms:neoforge:mc-1.21.1")
+include(":common:storage-api", ":common:storage-smb")
