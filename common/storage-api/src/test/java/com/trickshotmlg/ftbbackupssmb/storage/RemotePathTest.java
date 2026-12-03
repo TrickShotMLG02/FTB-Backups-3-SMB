@@ -17,4 +17,13 @@ class RemotePathTest {
     void rejectsAmbiguousOrEscapingPaths(String path) { assertThrows(IllegalArgumentException.class, () -> RemotePath.of(path)); }
 
     @Test void rejectsNull() { assertThrows(NullPointerException.class, () -> RemotePath.of(null)); }
+    @Test void providesParentAndContainedResolution() {
+        RemotePath root=RemotePath.of("");
+        assertTrue(root.parent().isEmpty());
+        RemotePath nested=RemotePath.of("a/b");
+        assertEquals(RemotePath.of("a"),nested.parent().orElseThrow());
+        assertEquals(RemotePath.of("a/b/c"),nested.resolve("c"));
+        assertThrows(IllegalArgumentException.class,()->nested.resolve("../escape"));
+        assertThrows(IllegalArgumentException.class,()->nested.resolve("/absolute"));
+    }
 }

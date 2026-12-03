@@ -31,6 +31,7 @@ public interface Storage extends AutoCloseable {
         Objects.requireNonNull(local, "local");
         Objects.requireNonNull(remote, "remote");
         try (InputStream in = java.nio.file.Files.newInputStream(local); OutputStream out = openOutput(remote, overwrite)) { in.transferTo(out); }
+        catch (StorageException e) { throw e; }
         catch (java.io.IOException e) { throw new StorageException("Unable to upload file", e); }
     }
     default void download(RemotePath remote, Path local) throws StorageException {
@@ -43,7 +44,8 @@ public interface Storage extends AutoCloseable {
             try (InputStream in=openInput(remote); OutputStream out=java.nio.file.Files.newOutputStream(temporary)) { in.transferTo(out); }
             try { java.nio.file.Files.move(temporary,local,java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING); }
             catch(java.nio.file.AtomicMoveNotSupportedException e) { java.nio.file.Files.move(temporary,local,java.nio.file.StandardCopyOption.REPLACE_EXISTING); }
-        } catch (java.io.IOException e) { throw new StorageException("Unable to download file", e); }
+        } catch (StorageException e) { throw e; }
+        catch (java.io.IOException e) { throw new StorageException("Unable to download file", e); }
         finally { if(temporary!=null) try { java.nio.file.Files.deleteIfExists(temporary); } catch(java.io.IOException ignored) { } }
     }
 }

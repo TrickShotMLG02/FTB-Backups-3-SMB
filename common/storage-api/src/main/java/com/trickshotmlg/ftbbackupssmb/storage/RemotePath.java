@@ -3,6 +3,7 @@ package com.trickshotmlg.ftbbackupssmb.storage;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /** A normalized relative path within a storage's configured root. */
 public final class RemotePath {
@@ -28,6 +29,14 @@ public final class RemotePath {
 
     public boolean isRoot() { return segments.isEmpty(); }
     public List<String> segments() { return segments; }
+    /** Returns the parent, or empty for the storage root. */
+    public Optional<RemotePath> parent() { return segments.isEmpty() ? Optional.empty() : Optional.of(new RemotePath(segments.subList(0, segments.size()-1))); }
+    /** Resolves a relative path below this path and rejects absolute or escaping input. */
+    public RemotePath resolve(String relative) {
+        RemotePath child=of(relative);
+        List<String> combined=new ArrayList<>(segments); combined.addAll(child.segments);
+        return new RemotePath(combined);
+    }
     /** Returns the path using the backend-independent forward slash separator. */
     public String toString() { return String.join("/", segments); }
     @Override public boolean equals(Object other) { return other instanceof RemotePath p && segments.equals(p.segments); }
