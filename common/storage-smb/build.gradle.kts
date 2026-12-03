@@ -32,7 +32,7 @@ tasks.test { useJUnitPlatform() }
 
 tasks.jacocoTestReport { dependsOn(tasks.test); reports { xml.required.set(true); html.required.set(true) } }
 tasks.register<JacocoReport>("jacocoIntegrationTestReport") {
-    dependsOn("integrationTest")
+    dependsOn(tasks.test, "integrationTest")
     executionData(fileTree(layout.buildDirectory).include("jacoco/test.exec", "jacoco/integrationTest.exec"))
     sourceSets(sourceSets.main.get())
     reports { xml.required.set(true); html.required.set(true) }
