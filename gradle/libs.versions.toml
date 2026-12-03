@@ -1,0 +1,11 @@
+[versions]
+neoforge-moddev = "2.0.78"
+junit = "5.11.4"
+
+[plugins]
+neoforge-moddev = { id = "net.neoforged.moddev", version.ref = "neoforge-moddev" }
+
+[libraries]
+junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
+junit-jupiter = { module = "org.junit.jupiter:junit-jupiter" }
+junit-launcher = { module = "org.junit.platform:junit-platform-launcher" }
