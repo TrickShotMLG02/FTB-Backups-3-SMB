@@ -33,6 +33,7 @@ public final class SmbConfiguration {
     private static Duration positive(Duration value, String name) {
         Objects.requireNonNull(value, name);
         if (value.isZero() || value.isNegative()) throw new IllegalArgumentException(name + " must be positive");
+        if (value.compareTo(Duration.ofMillis(Integer.MAX_VALUE)) > 0) throw new IllegalArgumentException(name + " exceeds the supported socket timeout range");
         return value;
     }
     public String host() { return host; } public int port() { return port; }

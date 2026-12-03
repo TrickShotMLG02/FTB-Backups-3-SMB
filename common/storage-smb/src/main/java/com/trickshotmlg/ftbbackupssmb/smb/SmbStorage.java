@@ -52,14 +52,14 @@ public final class SmbStorage implements Storage {
             sess = conn.authenticate(new AuthenticationContext(config.username(), config.password().toCharArray(), config.domain()));
             this.share = (DiskShare) sess.connectShare(config.share());
             this.client = c; this.connection = conn; this.session = sess;
-            if (!config.directory().isRoot()) createDirectories(config.directory());
+            if (!config.directory().isRoot()) createConfiguredDirectory();
         } catch (Exception e) {
-            closeQuietly(sess); closeQuietly(conn); closeQuietly(c);
-            throw new StorageException("Unable to establish SMB storage connection", e);
+            closeSuppressing(sess,e); closeSuppressing(conn,e); closeSuppressing(c,e);
+            throw failure("establish connection", e);
         }
     }
 
-    private static void closeQuietly(AutoCloseable closeable) { if (closeable != null) try { closeable.close(); } catch (Exception ignored) { } }
+    private static void closeSuppressing(AutoCloseable closeable, Exception primary) { if (closeable != null) try { closeable.close(); } catch (Exception cleanup) { primary.addSuppressed(cleanup); } }
     private static final class TimedSocketFactory extends SocketFactory {
         private final long timeoutMillis;
         TimedSocketFactory(long timeoutMillis) { this.timeoutMillis=timeoutMillis; }
@@ -93,14 +93,16 @@ public final class SmbStorage implements Storage {
     @Override public InputStream openInput(RemotePath p) throws StorageException {
         checkOpen();
         try { File f=share.openFile(path(p), of(FILE_READ_DATA, FILE_READ_ATTRIBUTES), null, ALL, FILE_OPEN, null);
-            return new FilterInputStream(f.getInputStream()) { @Override public void close() throws IOException { try { super.close(); } finally { f.close(); } } };
-        } catch (Exception e) { throw new StorageException("Unable to open remote file", e); }
+            InputStream input=f.getInputStream();
+            return new FilterInputStream(input) { @Override public void close() throws IOException { IOException primary=null; try { super.close(); } catch(IOException e){primary=e;} try{f.close();}catch(Exception e){if(primary==null)primary=new IOException("Unable to close SMB file handle",e);else primary.addSuppressed(e);} if(primary!=null)throw primary; } };
+        } catch (Exception e) { throw failure("open input",e); }
     }
     @Override public OutputStream openOutput(RemotePath p) throws StorageException { return openOutput(p,false); }
     @Override public OutputStream openOutput(RemotePath p, boolean overwrite) throws StorageException {
         checkOpen();
         try { File f=share.openFile(path(p), of(FILE_WRITE_DATA, FILE_WRITE_ATTRIBUTES, FILE_READ_ATTRIBUTES, SYNCHRONIZE), of(FILE_ATTRIBUTE_NORMAL), ALL, overwrite?FILE_OVERWRITE_IF:FILE_CREATE, null);
-            return new FilterOutputStream(f.getOutputStream()) { @Override public void close() throws IOException { try { super.close(); } finally { f.close(); } } };
+            OutputStream output=f.getOutputStream();
+            return new FilterOutputStream(output) { @Override public void close() throws IOException { IOException primary=null; try { super.close(); } catch(IOException e){primary=e;} try{f.close();}catch(Exception e){if(primary==null)primary=new IOException("Unable to close SMB file handle",e);else primary.addSuppressed(e);} if(primary!=null)throw primary; } };
         } catch (Exception e) { throw failure("open output",e); }
     }
     @Override public boolean exists(RemotePath p) throws StorageException { return metadata(p).isPresent(); }
@@ -114,19 +116,26 @@ public final class SmbStorage implements Storage {
     @Override public List<FileMetadata> list(RemotePath p) throws StorageException {
         checkOpen(); try { List<FileMetadata> out=new ArrayList<>(); for (var item:share.list(path(p))) {
             String name=item.getFileName(); if (name.equals(".")||name.equals("..")) continue;
-            RemotePath child=RemotePath.of(p.isRoot()?name:p+"/"+name); out.add(new FileMetadata(child,false,item.getEndOfFile(),null)); }
+            RemotePath child=RemotePath.of(p.isRoot()?name:p+"/"+name);
+            boolean directory=(item.getFileAttributes() & FILE_ATTRIBUTE_DIRECTORY.getValue())!=0;
+            out.add(new FileMetadata(child,directory,item.getEndOfFile(),null)); }
             return List.copyOf(out);
         } catch (Exception e) { throw failure("list directory",e); }
     }
     @Override public void createDirectories(RemotePath p) throws StorageException { checkOpen(); String cur=config.directory().toString();
         try { for(String s:p.segments()) { cur=cur.isEmpty()?s:cur+"\\"+s; if(!share.folderExists(cur)) share.mkdir(cur); } }
         catch(Exception e){throw failure("create directories",e);} }
+    private void createConfiguredDirectory() throws StorageException {
+        String current="";
+        try { for(String segment:config.directory().segments()) { current=current.isEmpty()?segment:current+"\\"+segment; if(!share.folderExists(current)) share.mkdir(current); } }
+        catch(Exception e) { throw failure("create configured directory",e); }
+    }
     @Override public void delete(RemotePath p) throws StorageException { checkOpen(); if(p.isRoot()) throw new StorageException(StorageException.Kind.INVALID_OPERATION,"Cannot delete the storage root",null); try { if(share.folderExists(path(p))) share.rmdir(path(p),false); else share.rm(path(p)); } catch(Exception e){throw failure("delete path",e);} }
     @Override public void move(RemotePath s, RemotePath t) throws StorageException { move(s,t,false); }
     @Override public void move(RemotePath s, RemotePath t, boolean overwrite) throws StorageException { checkOpen(); if(s.isRoot()||t.isRoot()) throw new StorageException(StorageException.Kind.INVALID_OPERATION,"Cannot move the storage root",null);
         try(File f=share.openFile(path(s),of(FILE_WRITE_ATTRIBUTES),null,ALL,FILE_OPEN,null)){f.rename(path(t),overwrite);} catch(Exception e){throw failure("move path",e);} }
     @Override public void close() throws StorageException { if(closed)return; closed=true; Exception failure=null;
-        try { share.close(); } catch(Exception e){failure=e;} try{session.close();}catch(Exception e){if(failure==null)failure=e;}
-        try{connection.close();}catch(Exception e){if(failure==null)failure=e;} try{client.close();}catch(Exception e){if(failure==null)failure=e;}
+        try { share.close(); } catch(Exception e){failure=e;} try{session.close();}catch(Exception e){if(failure==null)failure=e;else failure.addSuppressed(e);}
+        try{connection.close();}catch(Exception e){if(failure==null)failure=e;else failure.addSuppressed(e);} try{client.close();}catch(Exception e){if(failure==null)failure=e;else failure.addSuppressed(e);}
         if(failure!=null)throw new StorageException("Unable to close SMB storage",failure); }
 }
