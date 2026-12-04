@@ -7,15 +7,21 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      GRADLE_OPTS: "-Dorg.gradle.java.installations.fromEnv=JAVA_HOME_21_X64,JAVA_HOME_25_X64"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
       - uses: gradle/actions/setup-gradle@v4
-      - run: ./gradlew clean build test :common:archival:jacocoTestReport :common:backup:jacocoTestReport :common:storage-api:jacocoTestReport :common:storage-smb:jacocoTestReport :platforms:neoforge:mc-1.21.1:jacocoTestReport
-      - run: ./gradlew :common:storage-smb:integrationTest :common:storage-smb:jacocoIntegrationTestReport :common:backup:integrationTest :common:backup:jacocoIntegrationTestReport :platforms:neoforge:mc-1.21.1:integrationTest :platforms:neoforge:mc-1.21.1:jacocoIntegrationTestReport
+      - run: ./gradlew clean build test :common:archival:jacocoTestReport :common:backup:jacocoTestReport :common:storage-api:jacocoTestReport :common:storage-smb:jacocoTestReport :integration:ftb-backups-common:jacocoTestReport :platforms:neoforge:mc-1.21.1:jacocoTestReport :platforms:neoforge:mc-26.1.2:jacocoTestReport
+      - run: ./gradlew :common:storage-smb:integrationTest :common:storage-smb:jacocoIntegrationTestReport :common:backup:integrationTest :common:backup:jacocoIntegrationTestReport :platforms:neoforge:mc-1.21.1:integrationTest :platforms:neoforge:mc-1.21.1:jacocoIntegrationTestReport :platforms:neoforge:mc-26.1.2:integrationTest :platforms:neoforge:mc-26.1.2:jacocoIntegrationTestReport
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -28,4 +34,10 @@ jobs:
         with:
           name: ftbbackupssmb-neoforge-mc-1.21.1
           path: platforms/neoforge/mc-1.21.1/build/libs/*.jar
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: ftbbackupssmb-neoforge-mc-26.1.2
+          path: platforms/neoforge/mc-26.1.2/build/libs/*.jar
           if-no-files-found: error
