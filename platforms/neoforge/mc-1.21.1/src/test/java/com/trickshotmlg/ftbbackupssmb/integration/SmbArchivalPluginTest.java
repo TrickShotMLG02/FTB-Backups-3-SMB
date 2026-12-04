@@ -4,7 +4,7 @@ import com.trickshotmlg.ftbbackupssmb.archival.ArchiveManifest;
 import com.trickshotmlg.ftbbackupssmb.archival.ExtractionLimits;
 import com.trickshotmlg.ftbbackupssmb.archival.ZipArchives;
 import com.trickshotmlg.ftbbackupssmb.backup.VerificationPolicy;
-import com.trickshotmlg.ftbbackupssmb.config.SmbAddonSettings;
+import com.trickshotmlg.ftbbackupssmb.integration.SmbAddonSettings;
 import com.trickshotmlg.ftbbackupssmb.storage.FileMetadata;
 import com.trickshotmlg.ftbbackupssmb.storage.RemotePath;
 import com.trickshotmlg.ftbbackupssmb.storage.Storage;

@@ -1,7 +1,7 @@
 package com.trickshotmlg.ftbbackupssmb.integration;
 
 import com.trickshotmlg.ftbbackupssmb.backup.VerificationPolicy;
-import com.trickshotmlg.ftbbackupssmb.config.SmbAddonSettings;
+import com.trickshotmlg.ftbbackupssmb.integration.SmbAddonSettings;
 import com.trickshotmlg.ftbbackupssmb.smb.SmbConfiguration;
 import com.trickshotmlg.ftbbackupssmb.smb.SmbStorage;
 import com.trickshotmlg.ftbbackupssmb.storage.RemotePath;

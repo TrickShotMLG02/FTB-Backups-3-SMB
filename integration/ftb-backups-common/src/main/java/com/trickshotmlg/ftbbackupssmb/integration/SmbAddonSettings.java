@@ -1,5 +1,6 @@
-package com.trickshotmlg.ftbbackupssmb.config;
+package com.trickshotmlg.ftbbackupssmb.integration;
 
+import com.trickshotmlg.ftbbackupssmb.archival.ExtractionLimits;
 import com.trickshotmlg.ftbbackupssmb.backup.BackupOptions;
 import com.trickshotmlg.ftbbackupssmb.backup.VerificationPolicy;
 import com.trickshotmlg.ftbbackupssmb.smb.SmbConfiguration;
@@ -8,7 +9,7 @@ import java.time.Duration;
 import java.util.Objects;
 import java.util.function.Function;
 
-/** Immutable settings snapshot used for one archival operation. It stores an environment variable name, not a password. */
+/** Immutable SMB settings snapshot for one backup operation; it holds an environment key, never the password. */
 public record SmbAddonSettings(
         String host,
         int port,
@@ -35,7 +36,7 @@ public record SmbAddonSettings(
         if (connectTimeoutSeconds < 1 || socketTimeoutSeconds < 1) throw new IllegalArgumentException("SMB timeouts must be positive");
     }
 
-    /** Resolves credentials only when the plugin is used, without including secret values in errors. */
+    /** Resolves credentials only when the SMB plugin is used, without exposing the secret in errors. */
     public SmbConfiguration toSmbConfiguration(Function<String, String> environment) {
         Objects.requireNonNull(environment);
         String checkedHost = required(host, "smb.host");
@@ -62,7 +63,7 @@ public record SmbAddonSettings(
     }
 
     public BackupOptions backupOptions() {
-        return new BackupOptions(6, verification, com.trickshotmlg.ftbbackupssmb.archival.ExtractionLimits.defaults());
+        return new BackupOptions(6, verification, ExtractionLimits.defaults());
     }
 
     public RemotePath remotePath(String fileName) {

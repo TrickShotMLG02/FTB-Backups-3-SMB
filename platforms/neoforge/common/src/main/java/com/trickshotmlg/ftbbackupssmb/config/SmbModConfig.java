@@ -1,6 +1,7 @@
 package com.trickshotmlg.ftbbackupssmb.config;
 
 import com.trickshotmlg.ftbbackupssmb.backup.VerificationPolicy;
+import com.trickshotmlg.ftbbackupssmb.integration.SmbAddonSettings;
 import net.neoforged.neoforge.common.ModConfigSpec;
 
 /** NeoForge configuration values. The COMMON config type is not synchronized to connected clients. */

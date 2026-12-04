@@ -1,6 +1,7 @@
 package com.trickshotmlg.ftbbackupssmb.config;
 
 import com.trickshotmlg.ftbbackupssmb.backup.VerificationPolicy;
+import com.trickshotmlg.ftbbackupssmb.integration.SmbAddonSettings;
 import net.neoforged.neoforge.common.ModConfigSpec;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;

@@ -1,8 +1,7 @@
-package com.trickshotmlg.ftbbackupssmb.config;
+package com.trickshotmlg.ftbbackupssmb.integration;
 
 import com.trickshotmlg.ftbbackupssmb.backup.VerificationPolicy;
 import com.trickshotmlg.ftbbackupssmb.storage.RemotePath;
-import java.util.Map;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 

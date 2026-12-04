@@ -12,6 +12,10 @@ base { archivesName.set("ftbbackupssmb-neoforge-1.21.1") }
 java.toolchain.languageVersion.set(JavaLanguageVersion.of(21))
 
 val integrationTest by sourceSets.creating
+sourceSets.main { java.srcDir("../common/src/main/java") }
+sourceSets.test { java.srcDir("../common/src/test/java") }
+val sharedIntegrationSourceSet = project(":integration:ftb-backups-common")
+    .extensions.getByType<SourceSetContainer>().named("main")
 integrationTest.compileClasspath += sourceSets.main.get().output
 integrationTest.runtimeClasspath += sourceSets.main.get().runtimeClasspath
 configurations[integrationTest.implementationConfigurationName].extendsFrom(configurations.testImplementation.get())
@@ -24,24 +28,34 @@ neoForge {
     runs {
         create("server") { server(); programArgument("--nogui") }
     }
-    mods { create("ftbbackupssmb") { sourceSet(sourceSets.main.get()); sourceSet(integrationTest) } }
+    mods { create("ftbbackupssmb") {
+        sourceSet(sourceSets.main.get())
+        sourceSet(sharedIntegrationSourceSet.get())
+        sourceSet(integrationTest)
+    } }
 }
 
 dependencies {
     implementation(project(":common:backup"))
+    implementation(project(":integration:ftb-backups-common")) {
+        exclude(group = "org.slf4j", module = "slf4j-api")
+    }
     implementation(project(":common:storage-smb")) {
         exclude(group = "org.slf4j", module = "slf4j-api")
     }
     jarJar(project(":common:storage-api"))
     jarJar(project(":common:archival"))
     jarJar(project(":common:backup"))
+    jarJar(project(":integration:ftb-backups-common")) {
+        exclude(group = "org.slf4j", module = "slf4j-api")
+    }
     jarJar(project(":common:storage-smb")) {
         exclude(group = "org.slf4j", module = "slf4j-api")
     }
     jarJar("com.hierynomus:smbj:0.15.0") {
         exclude(group = "org.slf4j", module = "slf4j-api")
     }
-    jarJar(libs.asn.one)
+    jarJar(libs.asn.one) { exclude(group = "org.slf4j", module = "slf4j-api") }
     jarJar(libs.mbassador)
     jarJar(libs.bouncycastle)
     add("additionalRuntimeClasspath", "com.hierynomus:smbj:0.15.0")
