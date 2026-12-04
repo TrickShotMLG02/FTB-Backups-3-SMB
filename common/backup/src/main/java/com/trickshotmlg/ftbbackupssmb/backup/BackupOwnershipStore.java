@@ -99,6 +99,79 @@ public final class BackupOwnershipStore {
         return List.copyOf(claims);
     }
 
+    /** Best-effort read-only scan used by inventory; strict retention scans continue to fail closed. */
+    static OwnershipScan scanAllOwnerClaims(Storage storage, RemotePath archiveDirectory) throws IOException {
+        RemotePath namespace = archiveDirectory.resolve(".ftbbackupssmb");
+        if (!storage.exists(namespace)) return new OwnershipScan(List.of(), List.of());
+        List<ManagedBackup> claims = new ArrayList<>();
+        List<OwnershipIssue> issues = new ArrayList<>();
+        for (FileMetadata ownerEntry : storage.list(namespace)) {
+            if (ownerEntry.path().segments().size() != namespace.segments().size() + 1
+                    || ownerEntry.path().parent().filter(namespace::equals).isEmpty()) {
+                issues.add(new OwnershipIssue(ownerEntry.path(), "Unexpected nested entry in ownership namespace"));
+                continue;
+            }
+            if (!ownerEntry.directory()) {
+                issues.add(new OwnershipIssue(ownerEntry.path(), "Unexpected file in ownership namespace"));
+                continue;
+            }
+            String id = ownerEntry.path().segments().get(ownerEntry.path().segments().size() - 1);
+            RetentionPolicy policy;
+            try { policy = new RetentionPolicy(id, 1, 0, 0); }
+            catch (IllegalArgumentException invalid) {
+                issues.add(new OwnershipIssue(ownerEntry.path(), "Invalid owner collection: " + invalid.getMessage()));
+                continue;
+            }
+            if (!id.equals(policy.ownerId())) {
+                issues.add(new OwnershipIssue(ownerEntry.path(), "Owner directory is not canonical lowercase ASCII"));
+                continue;
+            }
+            RemotePath ownerDirectory = ownerEntry.path();
+            BackupOwnershipStore ownerStore = new BackupOwnershipStore(storage, archiveDirectory, id);
+            List<FileMetadata> entries;
+            try { entries = storage.list(ownerDirectory); }
+            catch (IOException failure) {
+                issues.add(issue(ownerDirectory, "Unable to enumerate ownership records: " + failure.getMessage(), failure));
+                continue;
+            }
+            for (FileMetadata entry : entries) {
+                if (entry.path().segments().size() != ownerDirectory.segments().size() + 1
+                        || entry.path().parent().filter(ownerDirectory::equals).isEmpty()) {
+                    issues.add(new OwnershipIssue(entry.path(), "Unexpected nested entry in ownership metadata directory"));
+                    continue;
+                }
+                String filename = entry.path().segments().get(entry.path().segments().size() - 1);
+                if (filename.endsWith(".part") || filename.startsWith(".")) continue;
+                if (!filename.endsWith(".record") || entry.directory()) {
+                    issues.add(new OwnershipIssue(entry.path(), "Unexpected entry in ownership metadata directory"));
+                    continue;
+                }
+                try {
+                    if (entry.size() > MAX_RECORD_BYTES) throw new IOException("Oversized ownership record");
+                    ManagedBackup record = ownerStore.readRecordFile(entry.path());
+                    if (!entry.path().equals(recordPath(ownerDirectory, record.archive())))
+                        throw new IOException("Ownership record filename does not match archive identity");
+                    claims.add(record);
+                } catch (IOException | RuntimeException invalid) {
+                    issues.add(issue(entry.path(), invalid.getMessage() == null
+                            ? "Invalid ownership record" : invalid.getMessage(), invalid));
+                }
+            }
+        }
+        return new OwnershipScan(claims, issues);
+    }
+
+    private static OwnershipIssue issue(RemotePath path, String message, Throwable failure) {
+        return new OwnershipIssue(path, message, failure instanceof StorageException storageFailure
+                ? storageFailure.kind() : null);
+    }
+    record OwnershipIssue(RemotePath path, String message, StorageException.Kind storageFailure) {
+        OwnershipIssue(RemotePath path, String message) { this(path, message, null); }
+    }
+    record OwnershipScan(List<ManagedBackup> claims, List<OwnershipIssue> issues) {
+        OwnershipScan { claims = List.copyOf(claims); issues = List.copyOf(issues); }
+    }
+
     /** Confirmed stale records remain visible so an executor can verify absence and remove only that record. */
     private ManagedBackup readRecordFile(RemotePath path) throws IOException {
         Optional<FileMetadata> metadata = storage.metadata(path);

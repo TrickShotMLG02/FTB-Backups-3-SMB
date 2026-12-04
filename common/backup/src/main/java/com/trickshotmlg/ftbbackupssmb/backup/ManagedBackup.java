@@ -10,13 +10,18 @@ public record ManagedBackup(String ownerId, RemotePath archive, Instant complete
         Objects.requireNonNull(ownerId); Objects.requireNonNull(archive); Objects.requireNonNull(completedAt); Objects.requireNonNull(sha256);
         ownerId = ownerId.toLowerCase(java.util.Locale.ROOT);
         if (!ownerId.matches("[a-z0-9][a-z0-9_-]{0,47}")) throw new IllegalArgumentException("Invalid managed backup owner");
+        validateArchivePath(archive);
+        if (size < 0 || !sha256.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("Invalid managed archive size or SHA-256");
+    }
+
+    static void validateArchivePath(RemotePath archive) {
+        Objects.requireNonNull(archive, "archive");
         String name = archive.toString();
         if (archive.isRoot() || archive.segments().size() != 1 || name.endsWith(".part") || name.equals(".ftbbackupssmb")
                 || name.endsWith(".") || name.endsWith(" ") || name.indexOf(':') >= 0 || name.indexOf('*') >= 0 || name.indexOf('?') >= 0
                 || name.indexOf('"') >= 0 || name.indexOf('<') >= 0 || name.indexOf('>') >= 0 || name.indexOf('|') >= 0
                 || !name.matches("[A-Za-z0-9][A-Za-z0-9._ -]{0,180}") || reserved(name))
             throw new IllegalArgumentException("Managed archive must be a safe direct-child filename");
-        if (size < 0 || !sha256.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("Invalid managed archive size or SHA-256");
     }
 
     private static boolean reserved(String name) {

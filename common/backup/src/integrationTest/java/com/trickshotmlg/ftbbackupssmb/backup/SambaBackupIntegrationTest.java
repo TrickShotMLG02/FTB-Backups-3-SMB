@@ -113,6 +113,72 @@ class SambaBackupIntegrationTest {
         }
     }
 
+    @Test void inventoryDiscoversSambaBackupsReadOnlyAfterRetentionAcrossConnections() throws Exception {
+        RemotePath directory = RemotePath.of("inventory-scope");
+        List<ManagedBackup> managed = new ArrayList<>();
+        try (SmbStorage storage = storage()) {
+            storage.createDirectories(directory);
+            BackupService backups = new BackupService(storage);
+            backups.create(ArchiveManifest.empty(), directory.resolve("inventory-unmanaged.zip"), BackupOptions.defaults(), null);
+            BackupOwnershipStore records = new BackupOwnershipStore(storage, directory, "inventory");
+            for (int i = 1; i <= 3; i++) {
+                RemotePath archive = RemotePath.of("inventory-managed-" + i + ".zip");
+                BackupResult published = backups.create(ArchiveManifest.empty(), directory.resolve(archive.toString()), BackupOptions.defaults(), null);
+                ManagedBackup record = new ManagedBackup("inventory", archive,
+                        java.time.Instant.parse("2026-04-0" + i + "T00:00:00Z"),
+                        published.archiveResult().archiveBytes(), published.sha256());
+                records.publish(record);
+                managed.add(record);
+            }
+            try (var incomplete = storage.openOutput(directory.resolve("inventory-incomplete.zip.part"), false)) { incomplete.write(7); }
+            RetentionResult pruned = new RetentionService(storage).execute(directory,
+                    new RetentionPolicy("inventory", 2, 0, 0), managed.get(2), java.time.Instant.parse("2026-04-04T00:00:00Z"));
+            assertEquals(List.of(managed.get(0)), pruned.deleted());
+        }
+
+        try (SmbStorage reopened = storage()) {
+            BackupOwnershipStore records = new BackupOwnershipStore(reopened, directory, "inventory");
+            List<ManagedBackup> recordsBefore = records.list();
+            Map<String, String> filesBefore = remoteListing(reopened, directory);
+            Map<String, String> hashesBefore = new HashMap<>();
+            BackupService backups = new BackupService(reopened);
+            for (String name : List.of("inventory-unmanaged.zip", "inventory-managed-2.zip", "inventory-managed-3.zip", "inventory-incomplete.zip.part"))
+                hashesBefore.put(name, backups.sha256(directory.resolve(name)));
+
+            RemoteBackupInventoryResult inventory = new RemoteBackupInventory(reopened).scan(directory);
+
+            assertTrue(inventory.complete(), inventory.diagnostics().toString());
+            assertEquals(List.of("inventory-scope/inventory-managed-3.zip", "inventory-scope/inventory-managed-2.zip", "inventory-scope/inventory-unmanaged.zip"),
+                    inventory.entries().stream().map(entry -> entry.path().toString()).toList());
+            assertEquals(RemoteBackupEntry.Status.MANAGED_SIZE_MATCH, inventory.entries().get(0).status());
+            assertEquals("inventory", inventory.entries().get(0).ownership().orElseThrow().ownerId());
+            assertEquals(managed.get(2).completedAt(), inventory.entries().get(0).ownership().orElseThrow().completedAt());
+            assertEquals(managed.get(2).sha256(), inventory.entries().get(0).ownership().orElseThrow().sha256());
+            assertEquals(RemoteBackupEntry.Status.UNMANAGED, inventory.entries().get(2).status());
+            assertTrue(inventory.entries().stream().allMatch(entry -> entry.integrityStatus() == RemoteBackupEntry.IntegrityStatus.NOT_VERIFIED));
+            assertTrue(inventory.entries().stream().noneMatch(entry -> entry.path().toString().endsWith(".part")));
+            assertFalse(reopened.exists(directory.resolve(managed.get(0).archive().toString())));
+            assertTrue(reopened.exists(directory.resolve("inventory-incomplete.zip.part")));
+            assertEquals(recordsBefore, records.list());
+            assertEquals(filesBefore, remoteListing(reopened, directory));
+            for (Map.Entry<String, String> before : hashesBefore.entrySet())
+                assertEquals(before.getValue(), backups.sha256(directory.resolve(before.getKey())), before.getKey());
+
+            RemotePath mismatch = managed.get(1).archive();
+            try (var output = reopened.openOutput(directory.resolve(mismatch.toString()), true)) { output.write(new byte[]{1, 2, 3}); }
+            var inconsistent = new RemoteBackupInventory(reopened).scan(directory);
+            assertEquals(RemoteBackupEntry.Status.MANAGED_SIZE_MISMATCH,
+                    inconsistent.entries().stream().filter(entry -> entry.path().equals(directory.resolve(mismatch.toString()))).findFirst().orElseThrow().status());
+        }
+    }
+
+    private static Map<String, String> remoteListing(Storage storage, RemotePath directory) throws Exception {
+        Map<String, String> listing = new TreeMap<>();
+        for (FileMetadata entry : storage.list(directory))
+            listing.put(entry.path().toString(), entry.directory() + ":" + entry.size());
+        return listing;
+    }
+
     private static void assertTreeEquals(Path source,Path restored)throws Exception {
         try(var walk=Files.walk(source)) {
             for(Path path:walk.toList()) {Path rel=source.relativize(path),actual=restored.resolve(rel.toString());assertTrue(Files.exists(actual),rel.toString());
