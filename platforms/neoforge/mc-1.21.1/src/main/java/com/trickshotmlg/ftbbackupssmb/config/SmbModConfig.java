@@ -1,0 +1,64 @@
+package com.trickshotmlg.ftbbackupssmb.config;
+
+import com.trickshotmlg.ftbbackupssmb.backup.VerificationPolicy;
+import net.neoforged.neoforge.common.ModConfigSpec;
+
+/** NeoForge configuration values. The COMMON config type is not synchronized to connected clients. */
+public final class SmbModConfig {
+    public static final ModConfigSpec SPEC;
+    private static final ModConfigSpec.ConfigValue<String> HOST;
+    private static final ModConfigSpec.IntValue PORT;
+    private static final ModConfigSpec.ConfigValue<String> SHARE;
+    private static final ModConfigSpec.ConfigValue<String> DIRECTORY;
+    private static final ModConfigSpec.ConfigValue<String> DOMAIN;
+    private static final ModConfigSpec.ConfigValue<String> USERNAME;
+    private static final ModConfigSpec.ConfigValue<String> PASSWORD_ENV;
+    private static final ModConfigSpec.IntValue CONNECT_TIMEOUT;
+    private static final ModConfigSpec.IntValue SOCKET_TIMEOUT;
+    private static final ModConfigSpec.BooleanValue REQUIRE_SIGNING;
+    private static final ModConfigSpec.BooleanValue REQUIRE_ENCRYPTION;
+    private static final ModConfigSpec.ConfigValue<String> VERIFICATION;
+
+    static {
+        ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
+        builder.push("smb");
+        HOST = builder.comment("SMB hostname or IP address. Required when the SMB plugin is selected.").define("host", "");
+        PORT = builder.defineInRange("port", 445, 1, 65535);
+        SHARE = builder.comment("Name of the SMB share.").define("share", "");
+        DIRECTORY = builder.comment("Optional directory within the share; empty means the share root.").define("directory", "");
+        DOMAIN = builder.comment("Optional authentication domain.").define("domain", "");
+        USERNAME = builder.define("username", "");
+        PASSWORD_ENV = builder.comment("Environment variable containing the SMB password; its value is never written to this file.")
+                .define("password_env", "FTB_SMB_PASSWORD");
+        builder.pop();
+
+        builder.push("connection");
+        CONNECT_TIMEOUT = builder.defineInRange("connect_timeout_seconds", 10, 1, 3600);
+        SOCKET_TIMEOUT = builder.defineInRange("socket_timeout_seconds", 60, 1, 3600);
+        REQUIRE_SIGNING = builder.define("require_signing", true);
+        REQUIRE_ENCRYPTION = builder.define("require_encryption", false);
+        builder.pop();
+
+        builder.push("backup");
+        VERIFICATION = builder.comment("Remote verification policy: NONE, SIZE or SHA256.")
+                .defineInList("verification", VerificationPolicy.SHA256.name(),
+                java.util.Arrays.stream(VerificationPolicy.values()).map(Enum::name).toList());
+        builder.pop();
+        SPEC = builder.build();
+    }
+
+    private SmbModConfig() { }
+
+    /** Captures the current values so a running backup uses one immutable configuration snapshot. */
+    public static SmbAddonSettings snapshot() {
+        VerificationPolicy verification;
+        try {
+            verification = VerificationPolicy.valueOf(VERIFICATION.get());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalStateException("backup.verification must be NONE, SIZE or SHA256", e);
+        }
+        return new SmbAddonSettings(HOST.get(), PORT.get(), SHARE.get(), DIRECTORY.get(), DOMAIN.get(), USERNAME.get(),
+                PASSWORD_ENV.get(), CONNECT_TIMEOUT.get(), SOCKET_TIMEOUT.get(), REQUIRE_SIGNING.get(),
+                REQUIRE_ENCRYPTION.get(), verification);
+    }
+}

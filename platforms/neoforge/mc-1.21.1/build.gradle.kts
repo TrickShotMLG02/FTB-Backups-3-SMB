@@ -1,4 +1,4 @@
-plugins { alias(libs.plugins.neoforge.moddev) }
+plugins { alias(libs.plugins.neoforge.moddev); jacoco }
 
 repositories {
     maven("https://maven.ftb.dev/releases") { content { includeGroup("dev.ftb.mods") } }
@@ -11,18 +11,68 @@ version = rootProject.version
 base { archivesName.set("ftbbackupssmb-neoforge-1.21.1") }
 java.toolchain.languageVersion.set(JavaLanguageVersion.of(21))
 
+val integrationTest by sourceSets.creating
+integrationTest.compileClasspath += sourceSets.main.get().output
+integrationTest.runtimeClasspath += sourceSets.main.get().runtimeClasspath
+configurations[integrationTest.implementationConfigurationName].extendsFrom(configurations.testImplementation.get())
+configurations[integrationTest.runtimeOnlyConfigurationName].extendsFrom(configurations.testRuntimeOnly.get())
+
 neoForge {
     version = "21.1.172"
+    addModdingDependenciesTo(sourceSets.test.get())
+    addModdingDependenciesTo(integrationTest)
     runs {
         create("server") { server(); programArgument("--nogui") }
     }
-    mods { create("ftbbackupssmb") { sourceSet(sourceSets.main.get()) } }
+    mods { create("ftbbackupssmb") { sourceSet(sourceSets.main.get()); sourceSet(integrationTest) } }
 }
 
 dependencies {
+    implementation(project(":common:backup"))
+    implementation(project(":common:storage-smb")) {
+        exclude(group = "org.slf4j", module = "slf4j-api")
+    }
+    jarJar(project(":common:storage-api"))
+    jarJar(project(":common:archival"))
+    jarJar(project(":common:backup"))
+    jarJar(project(":common:storage-smb")) {
+        exclude(group = "org.slf4j", module = "slf4j-api")
+    }
+    jarJar("com.hierynomus:smbj:0.15.0") {
+        exclude(group = "org.slf4j", module = "slf4j-api")
+    }
+    jarJar(libs.asn.one)
+    jarJar(libs.mbassador)
+    jarJar(libs.bouncycastle)
+    add("additionalRuntimeClasspath", "com.hierynomus:smbj:0.15.0")
+
     compileOnly("dev.ftb.mods:ftb-backups-3:21.1.5")
     runtimeOnly("dev.ftb.mods:ftb-backups-3:21.1.5")
     runtimeOnly("dev.ftb.mods:ftb-library-neoforge:2101.1.31")
+
+    testImplementation(platform(libs.junit.bom))
+    testImplementation(libs.junit.jupiter)
+    testImplementation("dev.ftb.mods:ftb-backups-3:21.1.5")
+    testRuntimeOnly(libs.junit.launcher)
+    add("integrationTestImplementation", platform(libs.junit.bom))
+    add("integrationTestImplementation", libs.junit.jupiter)
+    add("integrationTestRuntimeOnly", libs.junit.launcher)
+    add("integrationTestImplementation", libs.testcontainers)
+}
+
+tasks.test { useJUnitPlatform() }
+tasks.register<Test>("integrationTest") {
+    testClassesDirs = integrationTest.output.classesDirs
+    classpath = integrationTest.runtimeClasspath
+    useJUnitPlatform()
+    failOnNoDiscoveredTests = true
+}
+tasks.jacocoTestReport { dependsOn(tasks.test); reports { xml.required.set(true); html.required.set(true) } }
+tasks.register<JacocoReport>("jacocoIntegrationTestReport") {
+    dependsOn(tasks.test, "integrationTest")
+    executionData(fileTree(layout.buildDirectory).include("jacoco/test.exec", "jacoco/integrationTest.exec"))
+    sourceSets(sourceSets.main.get())
+    reports { xml.required.set(true); html.required.set(true) }
 }
 
 tasks.processResources {
