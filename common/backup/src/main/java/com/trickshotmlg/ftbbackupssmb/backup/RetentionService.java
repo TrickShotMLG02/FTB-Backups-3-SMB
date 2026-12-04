@@ -15,17 +15,29 @@ public final class RetentionService {
     /** Retention is safe only when this process exclusively owns the configured scope; SMB path operations are not atomic identity locks. */
     public RetentionResult execute(RemotePath archiveDirectory, RetentionPolicy policy, ManagedBackup current, Instant now) throws IOException {
         Objects.requireNonNull(archiveDirectory); Objects.requireNonNull(policy); Objects.requireNonNull(current); Objects.requireNonNull(now);
-        String scope = archiveDirectory + "\u0000" + policy.ownerId().toLowerCase(Locale.ROOT);
+        String scope = archiveDirectory.toString().toLowerCase(Locale.ROOT).replaceAll("[ .]+$", "");
         synchronized (LOCKS.computeIfAbsent(scope, ignored -> new Object())) {
             BackupOwnershipStore store = new BackupOwnershipStore(storage, archiveDirectory, policy.ownerId());
             ManagedBackup registered = store.read(current.archive()).orElseThrow(() -> new IOException("Current backup has no ownership record; retention was not run"));
             if (!registered.equals(current)) throw new IOException("Current backup ownership record does not match the published backup");
             List<ManagedBackup> inventory = new ArrayList<>(store.list());
             if (!inventory.contains(current)) throw new IOException("Current backup is absent from the ownership inventory");
+            List<ManagedBackup> allClaims = store.allOwnerClaims();
+            String currentIdentity = identity(current.archive().toString());
+            if (allClaims.stream().filter(claim -> identity(claim.archive().toString()).equals(currentIdentity)).count() != 1)
+                throw new IOException("Current backup has conflicting ownership claims");
+
+            RemotePath currentPath = archiveDirectory.resolve(current.archive().toString());
+            FileMetadata currentMetadata = storage.metadata(currentPath).orElseThrow(() -> new IOException("Current backup is missing; retention was not run"));
+            if (currentMetadata.directory() || currentMetadata.size() != current.size()
+                    || !new BackupService(storage).sha256(currentPath).equals(current.sha256()))
+                throw new IOException("Current backup integrity check failed; retention was not run");
 
             List<ManagedBackup> missing = new ArrayList<>();
             List<ManagedBackup> present = new ArrayList<>();
             for (ManagedBackup backup : inventory) {
+                if (!backup.equals(current) && allClaims.stream().filter(claim -> identity(claim.archive().toString()).equals(identity(backup.archive().toString()))).count() != 1)
+                    throw new IOException("Managed archive has conflicting ownership claims; retention stopped");
                 Optional<FileMetadata> metadata = storage.metadata(archiveDirectory.resolve(backup.archive().toString()));
                 if (metadata.isEmpty()) { missing.add(backup); continue; }
                 if (metadata.get().directory() || metadata.get().size() != backup.size()) throw new IOException("Managed archive identity or size mismatch; retention stopped");
@@ -55,4 +67,5 @@ public final class RetentionService {
     private static long total(List<ManagedBackup> backups, List<ManagedBackup> deleted) {
         long total = 0; for (ManagedBackup b : backups) if (!deleted.contains(b)) total = total > Long.MAX_VALUE - b.size() ? Long.MAX_VALUE : total + b.size(); return total;
     }
+    private static String identity(String filename) { return filename.toLowerCase(Locale.ROOT).replaceAll("[ .]+$", ""); }
 }

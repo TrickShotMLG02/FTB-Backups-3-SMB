@@ -34,8 +34,8 @@ class SambaBackupIntegrationTest {
     @Test void streamsBackupVerifiesRemoteAndRestoresSourceTree() throws Exception {
         ArchiveManifest manifest=createSource();Path source=manifest.entries().stream().filter(e->e.name().endsWith("binary.bin")).findFirst().orElseThrow().source().getParent().getParent();
         try(SmbStorage storage=storage()) {
-            BackupService service=new BackupService(storage);RemotePath target=RemotePath.of("direct.zip");BackupResult result=service.create(manifest,target,BackupOptions.defaults(),null);
-            assertEquals(VerificationPolicy.SHA256,result.verification());assertTrue(storage.exists(target));assertTrue(storage.list(RemotePath.of("")).stream().noneMatch(item->item.path().toString().endsWith(".part")));
+            BackupService service=new BackupService(storage);RemotePath target=RemotePath.of("direct-" + UUID.randomUUID() + ".zip");BackupResult result=service.create(manifest,target,BackupOptions.defaults(),null);
+            assertEquals(VerificationPolicy.SHA256,result.verification());assertTrue(storage.exists(target));assertTrue(storage.list(RemotePath.of("")).stream().noneMatch(item->item.path().toString().startsWith(target.toString() + ".") && item.path().toString().endsWith(".part")));
             Path restore=temp.resolve("direct-restore");service.restore(target,restore,new RestoreOptions(false,ExtractionLimits.defaults(),temp,result.archiveResult().archiveBytes(),result.sha256()),null);
             assertTreeEquals(source,restore.resolve("world"));
         }
@@ -75,6 +75,41 @@ class SambaBackupIntegrationTest {
             assertThrows(Exception.class, () -> owner.publish(record));
             owner.remove(archive);
             assertTrue(reopened.exists(archive));
+        }
+    }
+
+    @Test void retentionPrunesOldestRealSmbBackupAndPreservesUnmanagedFiles() throws Exception {
+        try (SmbStorage storage = storage()) {
+            BackupService backups = new BackupService(storage);
+            BackupOwnershipStore records = new BackupOwnershipStore(storage, RemotePath.of(""), "prune");
+            storage.createDirectories(RemotePath.of(""));
+            try (var out = storage.openOutput(RemotePath.of("unmanaged.zip"), false)) { out.write(99); }
+            List<ManagedBackup> made = new ArrayList<>();
+            for (int i = 1; i <= 3; i++) {
+                RemotePath path = RemotePath.of("managed-" + i + ".zip");
+                BackupResult published = backups.create(ArchiveManifest.empty(), path, BackupOptions.defaults(), null);
+                ManagedBackup record = new ManagedBackup("prune", path, java.time.Instant.parse("2026-01-0" + i + "T00:00:00Z"), published.archiveResult().archiveBytes(), published.sha256());
+                records.publish(record); made.add(record);
+            }
+            RemotePath incomplete = RemotePath.of("unfinished.zip.part");
+            try (var out = storage.openOutput(incomplete, false)) { out.write(1); }
+            RetentionResult result = new RetentionService(storage).execute(RemotePath.of(""), new RetentionPolicy("prune", 2, 0, 0), made.get(2), java.time.Instant.parse("2026-01-04T00:00:00Z"));
+            assertEquals(List.of(made.get(0)), result.deleted());
+            assertFalse(storage.exists(made.get(0).archive())); assertTrue(storage.exists(made.get(1).archive())); assertTrue(storage.exists(made.get(2).archive()));
+            assertTrue(records.read(made.get(0).archive()).isEmpty()); assertEquals(2, records.list().size());
+            assertTrue(storage.exists(RemotePath.of("unmanaged.zip"))); assertTrue(storage.exists(incomplete));
+        }
+    }
+
+    @Test void crossOwnerAndCaseAliasClaimsBlockSmbPruning() throws Exception {
+        try (SmbStorage storage = storage()) {
+            BackupResult published = new BackupService(storage).create(ArchiveManifest.empty(), RemotePath.of("Alias.zip"), BackupOptions.defaults(), null);
+            ManagedBackup own = new ManagedBackup("first", RemotePath.of("Alias.zip"), java.time.Instant.EPOCH, published.archiveResult().archiveBytes(), published.sha256());
+            ManagedBackup other = new ManagedBackup("second", RemotePath.of("alias.zip"), java.time.Instant.EPOCH.plusSeconds(1), published.archiveResult().archiveBytes(), published.sha256());
+            new BackupOwnershipStore(storage, RemotePath.of(""), "first").publish(own);
+            new BackupOwnershipStore(storage, RemotePath.of(""), "second").publish(other);
+            assertThrows(java.io.IOException.class, () -> new RetentionService(storage).execute(RemotePath.of(""), new RetentionPolicy("first", 1, 0, 0), own, java.time.Instant.now()));
+            assertTrue(storage.exists(RemotePath.of("Alias.zip")));
         }
     }
 

@@ -76,6 +76,29 @@ public final class BackupOwnershipStore {
         return found.values().stream().sorted(Comparator.comparing(ManagedBackup::completedAt).thenComparing(b -> b.archive().toString())).toList();
     }
 
+    /** Validates every owner collection in this archive directory for cross-owner and filesystem aliases. */
+    public List<ManagedBackup> allOwnerClaims() throws IOException {
+        RemotePath namespace = archiveDirectory.resolve(".ftbbackupssmb");
+        if (!storage.exists(namespace)) return List.of();
+        List<ManagedBackup> claims = new ArrayList<>();
+        for (FileMetadata entry : storage.list(namespace)) {
+            if (!entry.directory()) throw new IOException("Invalid entry in ownership namespace");
+            String id = entry.path().segments().get(entry.path().segments().size() - 1);
+            RetentionPolicy policy;
+            try { policy = new RetentionPolicy(id, 1, 0, 0); }
+            catch (IllegalArgumentException invalid) { throw new IOException("Invalid owner collection in metadata namespace", invalid); }
+            if (!id.equals(policy.ownerId())) throw new IOException("Owner directory is not canonical lowercase ASCII");
+            claims.addAll(new BackupOwnershipStore(storage, archiveDirectory, id).list());
+        }
+        Map<String, ManagedBackup> identities = new HashMap<>();
+        for (ManagedBackup claim : claims) {
+            String identity = claim.archive().toString().toLowerCase(Locale.ROOT).replaceAll("[ .]+$", "");
+            ManagedBackup previous = identities.putIfAbsent(identity, claim);
+            if (previous != null) throw new IOException("Conflicting or case-equivalent ownership claims for archive");
+        }
+        return List.copyOf(claims);
+    }
+
     /** Confirmed stale records remain visible so an executor can verify absence and remove only that record. */
     private ManagedBackup readRecordFile(RemotePath path) throws IOException {
         Optional<FileMetadata> metadata = storage.metadata(path);
