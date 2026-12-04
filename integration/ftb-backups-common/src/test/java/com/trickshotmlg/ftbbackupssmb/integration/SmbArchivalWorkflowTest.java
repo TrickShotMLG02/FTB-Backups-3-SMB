@@ -48,6 +48,28 @@ class SmbArchivalWorkflowTest {
     }
 
     @Test
+    void retentionWorkflowRegistersAndPrunesAfterSuccessfulRemotePublication() throws Exception {
+        LocalStorage storage = new LocalStorage(temp.resolve("retention-remote"));
+        SmbArchivalWorkflow workflow = workflow(() -> retentionSettings(), key -> "test-password", config -> storage);
+        Path firstSource = Files.writeString(temp.resolve("retention-first.txt"), "first");
+        Path secondSource = Files.writeString(temp.resolve("retention-second.txt"), "second");
+        Path thirdSource = Files.writeString(temp.resolve("retention-third.txt"), "third");
+        Path first = temp.resolve("backups/a.zip"), second = temp.resolve("backups/b.zip"), third = temp.resolve("backups/c.zip");
+        workflow.createArchive(first, new MapBuilder().add(firstSource, "data.txt").values(), 5, null, null);
+        workflow.createArchive(second, new MapBuilder().add(secondSource, "data.txt").values(), 5, null, null);
+        long thirdSize = workflow.createArchive(third, new MapBuilder().add(thirdSource, "data.txt").values(), 5, null, null);
+
+        assertFalse(storage.exists(RemotePath.of("a.zip")));
+        assertTrue(storage.exists(RemotePath.of("b.zip")));
+        assertTrue(storage.exists(RemotePath.of("c.zip")));
+        var records = new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage, RemotePath.of(""), "workflow-test");
+        assertTrue(records.read(RemotePath.of("a.zip")).isEmpty());
+        assertEquals(2, records.list().size());
+        assertEquals(Files.size(storage.file("c.zip")), thirdSize);
+        assertEquals(6, storage.closeCalls);
+    }
+
+    @Test
     void preservesLocalArchiveAndCleansTemporaryRemoteFileWhenPublicationFails() throws Exception {
         Path source = Files.writeString(temp.resolve("source.txt"), "retain the local archive");
         Path archive = temp.resolve("backups/failed.zip");
@@ -237,6 +259,11 @@ class SmbArchivalWorkflowTest {
     private static SmbAddonSettings settings(boolean deleteLocal, VerificationPolicy verification) {
         return new SmbAddonSettings("server", 445, "share", "backups", "", "backup", "TEST_PASSWORD", "",
                 5, 15, false, false, verification, deleteLocal);
+    }
+
+    private static SmbAddonSettings retentionSettings() {
+        return new SmbAddonSettings("server", 445, "share", "backups", "", "backup", "TEST_PASSWORD", "",
+                5, 15, false, false, VerificationPolicy.SHA256, false, true, "workflow-test", 2, 0, 0);
     }
 
     private static LocalStorage openLocalStorage(Path root) throws StorageException {

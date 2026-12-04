@@ -44,6 +44,7 @@ public final class RetentionService {
             List<ManagedBackup> candidates = RetentionPlanner.plan(present, policy, current.archive().toString(), now);
             List<ManagedBackup> deleted = new ArrayList<>(); List<String> cleanupFailures = new ArrayList<>(); long reclaimed = 0;
             for (ManagedBackup candidate : candidates) {
+                try {
                 Optional<FileMetadata> before = storage.metadata(archiveDirectory.resolve(candidate.archive().toString()));
                 if (before.isEmpty() || before.get().directory() || before.get().size() != candidate.size()) throw new IOException("Managed archive changed before deletion; retention stopped");
                 String actualHash = new BackupService(storage).sha256(archiveDirectory.resolve(candidate.archive().toString()));
@@ -51,6 +52,11 @@ public final class RetentionService {
                 storage.delete(archiveDirectory.resolve(candidate.archive().toString()));
                 deleted.add(candidate); reclaimed = reclaimed > Long.MAX_VALUE - candidate.size() ? Long.MAX_VALUE : reclaimed + candidate.size();
                 try { store.remove(candidate.archive()); } catch (IOException cleanup) { cleanupFailures.add(candidate.archive() + ": " + cleanup.getClass().getSimpleName()); }
+                } catch (IOException failure) {
+                    RetentionResult partial = new RetentionResult(deleted, reclaimed, cleanupFailures, missing, present.stream()
+                            .filter(b -> b.equals(current) || b.completedAt().equals(present.stream().map(ManagedBackup::completedAt).max(Comparator.naturalOrder()).orElse(b.completedAt()))).toList(), false);
+                    throw new RetentionExecutionException("Retention stopped after a partial pass", failure, partial);
+                }
             }
             List<ManagedBackup> protectedBackups = present.stream().filter(b -> !deleted.contains(b) && (b.equals(current)
                     || present.stream().filter(x -> !missing.contains(x)).max(Comparator.comparing(ManagedBackup::completedAt).thenComparing(x -> x.archive().toString())).orElse(b).equals(b))).toList();

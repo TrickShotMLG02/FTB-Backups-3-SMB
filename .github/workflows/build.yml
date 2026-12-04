@@ -21,7 +21,7 @@ jobs:
           java-version: '25'
       - uses: gradle/actions/setup-gradle@v4
       - run: ./gradlew clean build test :common:archival:jacocoTestReport :common:backup:jacocoTestReport :common:storage-api:jacocoTestReport :common:storage-smb:jacocoTestReport :integration:ftb-backups-common:jacocoTestReport :platforms:neoforge:mc-1.21.1:jacocoTestReport :platforms:neoforge:mc-26.1.2:jacocoTestReport
-      - run: ./gradlew :common:storage-smb:integrationTest :common:storage-smb:jacocoIntegrationTestReport :common:backup:integrationTest :common:backup:jacocoIntegrationTestReport :platforms:neoforge:mc-1.21.1:integrationTest :platforms:neoforge:mc-1.21.1:jacocoIntegrationTestReport :platforms:neoforge:mc-26.1.2:integrationTest :platforms:neoforge:mc-26.1.2:jacocoIntegrationTestReport
+      - run: ./gradlew :common:storage-smb:integrationTest :common:storage-smb:jacocoIntegrationTestReport :common:backup:integrationTest :common:backup:jacocoIntegrationTestReport :integration:ftb-backups-common:integrationTest :integration:ftb-backups-common:jacocoIntegrationTestReport :platforms:neoforge:mc-1.21.1:integrationTest :platforms:neoforge:mc-1.21.1:jacocoIntegrationTestReport :platforms:neoforge:mc-26.1.2:integrationTest :platforms:neoforge:mc-26.1.2:jacocoIntegrationTestReport
       - uses: actions/upload-artifact@v4
         if: always()
         with:

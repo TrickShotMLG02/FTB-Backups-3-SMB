@@ -32,5 +32,22 @@ class RetentionServiceTest {
         assertThrows(java.io.IOException.class, () -> new RetentionService(storage).execute(RemotePath.of(""), new RetentionPolicy("server", 1, 0, 0), newest, Instant.now()));
         assertTrue(storage.exists(RemotePath.of("candidate.zip")));
     }
+    @Test void preservesConfirmedDeletionsWhenALaterCandidateFails() throws Exception {
+        var storage = new BackupServiceTest.TestStorage(temp.resolve("partial")) {
+            int deletions;
+            @Override public void delete(RemotePath path) throws com.trickshotmlg.ftbbackupssmb.storage.StorageException {
+                if (path.toString().endsWith(".zip") && ++deletions == 2) throw new com.trickshotmlg.ftbbackupssmb.storage.StorageException("injected delete failure");
+                super.delete(path);
+            }
+        };
+        var store = new BackupOwnershipStore(storage, RemotePath.of(""), "server");
+        ManagedBackup[] items = new ManagedBackup[4];
+        for (int i=0;i<4;i++) { byte[] bytes={ (byte)i }; RemotePath name=RemotePath.of("p"+i+".zip"); storage.write(name,bytes);
+            items[i]=new ManagedBackup("server",name,Instant.EPOCH.plusSeconds(i),1,hash(bytes));store.publish(items[i]); }
+        var thrown=assertThrows(RetentionExecutionException.class,()->new RetentionService(storage).execute(RemotePath.of(""),new RetentionPolicy("server",2,0,0),items[3],Instant.now()));
+        assertEquals(java.util.List.of(items[0]),thrown.partialResult().deleted());
+        assertEquals(1,thrown.partialResult().reclaimedBytes());
+        assertFalse(storage.exists(items[0].archive())); assertTrue(storage.exists(items[1].archive()));
+    }
     private static String hash(byte[] bytes) throws Exception { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)); }
 }

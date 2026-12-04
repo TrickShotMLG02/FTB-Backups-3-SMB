@@ -76,7 +76,7 @@ class BackupServiceTest {
     private static byte[] hash(byte[] bytes)throws Exception{return MessageDigest.getInstance("SHA-256").digest(bytes);}
     private static String digest(byte[] bytes)throws Exception{return HexFormat.of().formatHex(hash(bytes));}
 
-    static final class TestStorage implements Storage {
+    static class TestStorage implements Storage {
         final Path root;boolean failClose,failMove,failDelete,corruptNextRead;TestStorage(Path root)throws IOException{this.root=root;Files.createDirectories(root);}
         Path resolve(RemotePath p){Path out=root;for(String s:p.segments())out=out.resolve(s);return out;}
         List<String> files()throws IOException{try(var walk=Files.walk(root)){return walk.filter(Files::isRegularFile).map(root::relativize).map(Path::toString).toList();}}
