@@ -12,7 +12,10 @@ base { archivesName.set("ftbbackupssmb-neoforge-26.1.2") }
 java.toolchain.languageVersion.set(JavaLanguageVersion.of(25))
 
 val integrationTest by sourceSets.creating
-sourceSets.main { java.srcDir("../common/src/main/java") }
+sourceSets.main {
+    java.srcDir("../common/src/main/java")
+    resources.srcDir("../common/src/main/resources")
+}
 sourceSets.test { java.srcDir("../common/src/test/java") }
 val sharedIntegrationSourceSet = project(":integration:ftb-backups-common")
     .extensions.getByType<SourceSetContainer>().named("main")
