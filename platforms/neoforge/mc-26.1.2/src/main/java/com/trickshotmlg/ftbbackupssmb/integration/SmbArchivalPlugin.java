@@ -5,6 +5,7 @@ import com.trickshotmlg.ftbbackupssmb.smb.SmbStorage;
 import dev.ftb.mods.ftbbackups.api.IArchivalPlugin;
 import java.util.Objects;
 import net.minecraft.resources.Identifier;
+import net.neoforged.fml.loading.FMLPaths;
 
 /** Minecraft 26.1 adapter for the shared SMB archival workflow. */
 public final class SmbArchivalPlugin implements IArchivalPlugin {
@@ -12,7 +13,8 @@ public final class SmbArchivalPlugin implements IArchivalPlugin {
     private final SmbArchivalWorkflow workflow;
 
     public SmbArchivalPlugin() {
-        this(new SmbArchivalWorkflow(SmbModConfig::snapshot, System::getenv, SmbStorage::new));
+        this(new SmbArchivalWorkflow(SmbModConfig::snapshot, System::getenv, SmbStorage::new,
+                () -> FMLPaths.CONFIGDIR.get().resolve("ftbbackupssmb.toml")));
     }
 
     public SmbArchivalPlugin(SmbArchivalWorkflow workflow) {

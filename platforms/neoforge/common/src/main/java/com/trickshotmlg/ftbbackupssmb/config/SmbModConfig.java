@@ -14,11 +14,13 @@ public final class SmbModConfig {
     private static final ModConfigSpec.ConfigValue<String> DOMAIN;
     private static final ModConfigSpec.ConfigValue<String> USERNAME;
     private static final ModConfigSpec.ConfigValue<String> PASSWORD_ENV;
+    private static final ModConfigSpec.ConfigValue<String> PASSWORD;
     private static final ModConfigSpec.IntValue CONNECT_TIMEOUT;
     private static final ModConfigSpec.IntValue SOCKET_TIMEOUT;
     private static final ModConfigSpec.BooleanValue REQUIRE_SIGNING;
     private static final ModConfigSpec.BooleanValue REQUIRE_ENCRYPTION;
     private static final ModConfigSpec.ConfigValue<String> VERIFICATION;
+    private static final ModConfigSpec.BooleanValue DELETE_LOCAL_AFTER_UPLOAD;
 
     static {
         ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
@@ -31,6 +33,8 @@ public final class SmbModConfig {
         USERNAME = builder.define("username", "");
         PASSWORD_ENV = builder.comment("Environment variable containing the SMB password; its value is never written to this file.")
                 .define("password_env", "FTB_SMB_PASSWORD");
+        PASSWORD = builder.comment("SMB password stored in plaintext in this server-local configuration file. Prefer password_env where possible.")
+                .define("password", "");
         builder.pop();
 
         builder.push("connection");
@@ -44,6 +48,8 @@ public final class SmbModConfig {
         VERIFICATION = builder.comment("Remote verification policy: NONE, SIZE or SHA256.")
                 .defineInList("verification", VerificationPolicy.SHA256.name(),
                 java.util.Arrays.stream(VerificationPolicy.values()).map(Enum::name).toList());
+        DELETE_LOCAL_AFTER_UPLOAD = builder.comment("Delete the newly created local archive after successful remote SHA-256 verification and publication.")
+                .define("delete_local_after_upload", false);
         builder.pop();
         SPEC = builder.build();
     }
@@ -59,7 +65,7 @@ public final class SmbModConfig {
             throw new IllegalStateException("backup.verification must be NONE, SIZE or SHA256", e);
         }
         return new SmbAddonSettings(HOST.get(), PORT.get(), SHARE.get(), DIRECTORY.get(), DOMAIN.get(), USERNAME.get(),
-                PASSWORD_ENV.get(), CONNECT_TIMEOUT.get(), SOCKET_TIMEOUT.get(), REQUIRE_SIGNING.get(),
-                REQUIRE_ENCRYPTION.get(), verification);
+                PASSWORD_ENV.get(), PASSWORD.get(), CONNECT_TIMEOUT.get(), SOCKET_TIMEOUT.get(), REQUIRE_SIGNING.get(),
+                REQUIRE_ENCRYPTION.get(), verification, DELETE_LOCAL_AFTER_UPLOAD.get());
     }
 }

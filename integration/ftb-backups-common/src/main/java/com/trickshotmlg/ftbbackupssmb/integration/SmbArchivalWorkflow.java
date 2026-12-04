@@ -15,6 +15,11 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -27,21 +32,31 @@ public final class SmbArchivalWorkflow {
     private final Supplier<SmbAddonSettings> settings;
     private final Function<String, String> environment;
     private final StorageFactory storageFactory;
+    private final Supplier<Path> protectedConfigFile;
 
     public SmbArchivalWorkflow(Supplier<SmbAddonSettings> settings, Function<String, String> environment,
                                StorageFactory storageFactory) {
+        this(settings, environment, storageFactory, () -> null);
+    }
+
+    public SmbArchivalWorkflow(Supplier<SmbAddonSettings> settings, Function<String, String> environment,
+                               StorageFactory storageFactory, Supplier<Path> protectedConfigFile) {
         this.settings = Objects.requireNonNull(settings);
         this.environment = Objects.requireNonNull(environment);
         this.storageFactory = Objects.requireNonNull(storageFactory);
+        this.protectedConfigFile = Objects.requireNonNull(protectedConfigFile);
     }
 
     /**
      * Creates FTB's local ZIP, then publishes and verifies a remote copy before returning its exact size.
-     * The local archive is retained if remote publication fails.
+     * The local archive is retained if remote publication fails. Optional local deletion happens only after
+     * the storage instance closes successfully and only when this operation can identify its own archive.
      */
     public long createArchive(Path archivePath, java.util.Map<Path, String> manifest, int compressionLevel,
                               Consumer<String> progress, Consumer<String> log) throws Exception {
-        ArchiveManifest archiveManifest = FtbManifestAdapter.adapt(manifest);
+        SmbAddonSettings operationSettings = Objects.requireNonNull(settings.get(), "settings snapshot");
+        var backupOptions = operationSettings.backupOptions();
+        ArchiveManifest archiveManifest = FtbManifestAdapter.adapt(manifest, protectedConfigFile.get());
         if (compressionLevel < 0 || compressionLevel > 9) {
             throw new IllegalArgumentException("FTB compression level must be between 0 and 9");
         }
@@ -53,28 +68,46 @@ public final class SmbArchivalWorkflow {
 
         Path temporary = parent.resolve("." + destination.getFileName() + "." + UUID.randomUUID() + ".part");
         boolean finalized = false;
+        LocalFileIdentity localIdentity = null;
         Exception primary = null;
         try {
             Set<String> fileNames = archiveManifest.entries().stream().map(entry -> entry.name().replace('\\', '/'))
                     .collect(java.util.stream.Collectors.toUnmodifiableSet());
             ArchiveResult created = ZipArchives.create(archiveManifest, temporary, compressionLevel, update ->
                     notifyFileProgress(fileNames, progress, update));
+            if (operationSettings.deleteLocalAfterUpload()) {
+                try {
+                    localIdentity = captureIdentity(temporary);
+                } catch (IOException | SecurityException identityFailure) {
+                    sendLogSafely(log, "Remote backup may succeed, but local archive cleanup is disabled because its file identity could not be verified");
+                }
+            }
             Files.move(temporary, destination);
             finalized = true;
 
-            SmbAddonSettings operationSettings = settings.get();
             SmbConfiguration smbConfiguration = operationSettings.toSmbConfiguration(environment);
             RemotePath remote = operationSettings.remotePath(destination.getFileName().toString());
-            sendLog(log, "Replicating local backup " + destination.getFileName() + " to SMB with "
+            sendLogSafely(log, "Replicating local backup " + destination.getFileName() + " to SMB with "
                     + operationSettings.verification() + " verification");
             try (Storage storage = storageFactory.open(smbConfiguration)) {
-                new BackupService(storage).replicate(destination, remote, operationSettings.backupOptions(), null);
+                var published = new BackupService(storage).replicate(destination, remote, backupOptions, null);
+                if (operationSettings.deleteLocalAfterUpload() && localIdentity != null) {
+                    localIdentity = localIdentity.withRemoteDigest(published.sha256());
+                }
             } catch (Exception failure) {
-                sendLog(log, "SMB replication failed for local backup " + destination.getFileName() + " ("
+                sendLogSafely(log, "SMB replication failed for local backup " + destination.getFileName() + " ("
                         + failure.getClass().getSimpleName() + ")");
                 throw failure;
             }
-            sendLog(log, "Published verified SMB backup " + remote);
+            sendLogSafely(log, "Published verified SMB backup " + remote);
+            if (operationSettings.deleteLocalAfterUpload()) {
+                String cleanupIssue = deleteOwnedArchive(destination, localIdentity);
+                if (cleanupIssue != null) {
+                    sendLogSafely(log, "Remote backup succeeded, but local archive cleanup did not: " + cleanupIssue);
+                } else {
+                    sendLogSafely(log, "Removed local archive after SHA-256 verified SMB publication: " + destination.getFileName());
+                }
+            }
             return created.archiveBytes();
         } catch (Exception failure) {
             primary = failure;
@@ -106,8 +139,95 @@ public final class SmbArchivalWorkflow {
         if (progress != null) progress.accept(fileName);
     }
 
-    private static void sendLog(Consumer<String> log, String message) {
-        if (log != null) log.accept(message);
+    private static void sendLogSafely(Consumer<String> log, String message) {
+        if (log == null) return;
+        try {
+            log.accept(message);
+        } catch (RuntimeException ignored) {
+            // Cleanup is best effort after remote publication; a logging callback cannot turn it into a failure.
+        }
+    }
+
+    private static LocalFileIdentity captureIdentity(Path archive) throws IOException {
+        BasicFileAttributes attributes = Files.readAttributes(archive, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!attributes.isRegularFile() || attributes.isSymbolicLink()) return null;
+        if (attributes.fileKey() == null && attributes.creationTime().equals(FileTime.fromMillis(0))) return null;
+        String contentSha256 = sha256(archive);
+        BasicFileAttributes afterHash = Files.readAttributes(archive, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!sameIdentity(attributes, afterHash)) return null;
+        return new LocalFileIdentity(attributes.fileKey(), attributes.size(), attributes.lastModifiedTime(),
+                attributes.creationTime(), contentSha256, null);
+    }
+
+    /** Moves to a unique same-directory name before checking identity, so a replacement is never deleted. */
+    private static String deleteOwnedArchive(Path archive, LocalFileIdentity expected) {
+        if (expected == null) return "the filesystem does not expose a stable file identity; the local copy was retained";
+        Path staged = archive.resolveSibling("." + archive.getFileName() + "." + UUID.randomUUID() + ".delete");
+        try {
+            Files.move(archive, staged);
+        } catch (IOException | SecurityException e) {
+            return "could not move the completed local archive for safe cleanup; the remote copy is available";
+        }
+
+        try {
+            BasicFileAttributes stagedAttributes = Files.readAttributes(staged, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            boolean sameFile = sameIdentity(expected, stagedAttributes);
+            boolean sameContent = expected.sourceSha256().equals(expected.remoteSha256())
+                    && expected.sourceSha256().equals(sha256(staged));
+            if (!sameFile || !sameContent) {
+                try {
+                    Files.move(staged, archive);
+                    return "the local archive path changed during upload; the replacement was preserved";
+                } catch (IOException | SecurityException restoreFailure) {
+                    return "the local archive path changed and the replacement remains at " + staged.getFileName();
+                }
+            }
+            Files.delete(staged);
+            return null;
+        } catch (IOException | SecurityException deletionFailure) {
+            try {
+                Files.move(staged, archive);
+                return "could not delete the completed local archive; it was restored locally";
+            } catch (IOException | SecurityException restoreFailure) {
+                return "could not delete or restore the staged local archive " + staged.getFileName();
+            }
+        }
+    }
+
+    private static String sha256(Path path) throws IOException {
+        final MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
+        }
+        byte[] buffer = new byte[64 * 1024];
+        try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+            int count;
+            while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count);
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static boolean sameIdentity(BasicFileAttributes expected, BasicFileAttributes actual) {
+        if (!actual.isRegularFile() || actual.isSymbolicLink() || expected.size() != actual.size()
+                || !expected.lastModifiedTime().equals(actual.lastModifiedTime())
+                || !expected.creationTime().equals(actual.creationTime())) return false;
+        return expected.fileKey() == null || expected.fileKey().equals(actual.fileKey());
+    }
+
+    private static boolean sameIdentity(LocalFileIdentity expected, BasicFileAttributes actual) {
+        if (!actual.isRegularFile() || actual.isSymbolicLink() || expected.size() != actual.size()
+                || !expected.lastModifiedTime().equals(actual.lastModifiedTime())
+                || !expected.creationTime().equals(actual.creationTime())) return false;
+        return expected.fileKey() == null || expected.fileKey().equals(actual.fileKey());
+    }
+
+    private record LocalFileIdentity(Object fileKey, long size, FileTime lastModifiedTime,
+                                     FileTime creationTime, String sourceSha256, String remoteSha256) {
+        LocalFileIdentity withRemoteDigest(String digest) {
+            return new LocalFileIdentity(fileKey, size, lastModifiedTime, creationTime, sourceSha256, digest);
+        }
     }
 
     @FunctionalInterface

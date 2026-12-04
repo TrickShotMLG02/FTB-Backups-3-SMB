@@ -75,6 +75,45 @@ class SambaFtbArchivalPluginTest {
         }
     }
 
+    @Test
+    void directConfigPasswordPublishesSha256VerifiedArchiveBeforeDeletingLocalCopy() throws Exception {
+        Context context = sourceContext("direct-password-delete.zip");
+        SmbAddonSettings settings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE,
+                "worlds/server", "", USER, "", PASSWORD, 5, 20, true, false,
+                VerificationPolicy.SHA256, true);
+        var plugin = new SmbArchivalPlugin(new SmbArchivalWorkflow(() -> settings,
+                name -> { fail("empty password_env must disable environment lookup"); return null; }, SmbStorage::new));
+
+        long resultSize = plugin.createArchive(context);
+
+        assertFalse(Files.exists(context.archivePath()));
+        Path remote = download(RemotePath.of("direct-password-delete.zip"));
+        assertEquals(resultSize, Files.size(remote));
+        Path restored = temp.resolve("direct-password-restored");
+        plugin.restoreArchive(new RestoreContext(remote, restored, new ArrayList<>()));
+        assertEquals("level data", Files.readString(restored.resolve("world/level.dat")));
+        Path originalChunk = context.manifest().keySet().stream().filter(path -> path.toString().endsWith("r.0.0.mca")).findFirst().orElseThrow();
+        assertArrayEquals(sha256(Files.readAllBytes(originalChunk)),
+                sha256(Files.readAllBytes(restored.resolve("world/region/r.0.0.mca"))));
+    }
+
+    @Test
+    void localDeletionModeRetainsArchiveWhenAuthenticationFails() throws Exception {
+        Context context = sourceContext("direct-password-failure.zip");
+        SmbAddonSettings settings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE,
+                "worlds/server", "", USER, "", "incorrect-password", 5, 20, true, false,
+                VerificationPolicy.SHA256, true);
+        var plugin = new SmbArchivalPlugin(new SmbArchivalWorkflow(() -> settings, name -> null, SmbStorage::new));
+
+        assertThrows(StorageException.class, () -> plugin.createArchive(context));
+
+        assertTrue(Files.isRegularFile(context.archivePath()));
+        try (SmbStorage storage = openStorage(PASSWORD, "worlds/server")) {
+            assertFalse(storage.exists(RemotePath.of("direct-password-failure.zip")));
+            assertTrue(storage.list(RemotePath.of("")).stream().noneMatch(entry -> entry.path().toString().endsWith(".part")));
+        }
+    }
+
     private Context sourceContext(String filename) throws Exception {
         Path root = Files.createDirectories(temp.resolve(filename).resolve("source"));
         Path region = Files.createDirectories(root.resolve("world/region"));
@@ -93,7 +132,7 @@ class SambaFtbArchivalPluginTest {
 
     private SmbArchivalPlugin plugin(String password, String directory) {
         SmbAddonSettings settings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE, directory,
-                "", USER, "INTEGRATION_TEST_PASSWORD", 5, 20, true, false, VerificationPolicy.SHA256);
+                "", USER, "INTEGRATION_TEST_PASSWORD", "", 5, 20, true, false, VerificationPolicy.SHA256, false);
         return new SmbArchivalPlugin(new SmbArchivalWorkflow(() -> settings, name -> password, SmbStorage::new));
     }
 

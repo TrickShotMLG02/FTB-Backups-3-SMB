@@ -35,8 +35,10 @@ class SmbArchivalPluginTest {
         List<String> createdProgress = new ArrayList<>();
         Map<Path, String> manifest = new LinkedHashMap<>();
         manifest.put(source, "world/level.dat");
+        SmbAddonSettings missingCredentials = new SmbAddonSettings("", 445, "", "", "", "", "", "",
+                10, 60, true, false, com.trickshotmlg.ftbbackupssmb.backup.VerificationPolicy.SHA256, false);
         SmbArchivalPlugin plugin = new SmbArchivalPlugin(new SmbArchivalWorkflow(
-                () -> { throw new IllegalStateException("missing settings"); },
+                () -> missingCredentials,
                 key -> null, config -> { throw new AssertionError("SMB must not connect"); }));
 
         assertThrows(IllegalStateException.class, () -> plugin.createArchive(

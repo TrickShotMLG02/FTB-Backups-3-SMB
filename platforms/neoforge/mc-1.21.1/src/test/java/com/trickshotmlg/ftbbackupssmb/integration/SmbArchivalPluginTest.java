@@ -139,8 +139,8 @@ class SmbArchivalPluginTest {
     }
 
     private static SmbAddonSettings settings() {
-        return new SmbAddonSettings("samba", 445, "share", "mc-backups", "", "backup", "TEST_PASSWORD",
-                5, 15, false, false, VerificationPolicy.SHA256);
+        return new SmbAddonSettings("samba", 445, "share", "mc-backups", "", "backup", "TEST_PASSWORD", "",
+                5, 15, false, false, VerificationPolicy.SHA256, false);
     }
 
     private SmbArchivalPlugin plugin(TestStorage storage, Supplier<SmbAddonSettings> settings) {

@@ -9,7 +9,7 @@ import java.time.Duration;
 import java.util.Objects;
 import java.util.function.Function;
 
-/** Immutable SMB settings snapshot for one backup operation; it holds an environment key, never the password. */
+/** Immutable SMB settings snapshot for one backup operation; direct passwords are redacted from its string form. */
 public record SmbAddonSettings(
         String host,
         int port,
@@ -18,11 +18,13 @@ public record SmbAddonSettings(
         String domain,
         String username,
         String passwordEnvironmentVariable,
+        String password,
         int connectTimeoutSeconds,
         int socketTimeoutSeconds,
         boolean requireSigning,
         boolean requireEncryption,
-        VerificationPolicy verification) {
+        VerificationPolicy verification,
+        boolean deleteLocalAfterUpload) {
 
     public SmbAddonSettings {
         Objects.requireNonNull(host);
@@ -31,6 +33,7 @@ public record SmbAddonSettings(
         Objects.requireNonNull(domain);
         Objects.requireNonNull(username);
         Objects.requireNonNull(passwordEnvironmentVariable);
+        Objects.requireNonNull(password);
         Objects.requireNonNull(verification);
         if (port < 1 || port > 65535) throw new IllegalArgumentException("SMB port must be between 1 and 65535");
         if (connectTimeoutSeconds < 1 || socketTimeoutSeconds < 1) throw new IllegalArgumentException("SMB timeouts must be positive");
@@ -42,13 +45,21 @@ public record SmbAddonSettings(
         String checkedHost = required(host, "smb.host");
         String checkedShare = required(share, "smb.share");
         String checkedUsername = required(username, "smb.username");
-        String variable = required(passwordEnvironmentVariable, "smb.password_env");
-        if (!variable.matches("[A-Za-z_][A-Za-z0-9_]*")) {
-            throw new IllegalStateException("smb.password_env must be a valid environment variable name");
+        String resolvedPassword = password;
+        if (!passwordEnvironmentVariable.isEmpty()) {
+            if (!passwordEnvironmentVariable.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+                throw new IllegalStateException("smb.password_env must be a valid environment variable name or empty");
+            }
+            String environmentPassword = environment.apply(passwordEnvironmentVariable);
+            if (environmentPassword != null && !environmentPassword.isEmpty()) {
+                resolvedPassword = environmentPassword;
+            }
         }
-        String password = environment.apply(variable);
-        if (password == null || password.isEmpty()) {
-            throw new IllegalStateException("SMB password is unavailable; set environment variable " + variable);
+        if (resolvedPassword.isEmpty()) {
+            String hint = passwordEnvironmentVariable.isEmpty()
+                    ? "configure smb.password"
+                    : "set environment variable " + passwordEnvironmentVariable + " or configure smb.password";
+            throw new IllegalStateException("SMB password is unavailable; " + hint);
         }
 
         RemotePath remoteDirectory;
@@ -57,12 +68,15 @@ public record SmbAddonSettings(
         } catch (IllegalArgumentException e) {
             throw new IllegalStateException("smb.directory must be a valid relative share path", e);
         }
-        return new SmbConfiguration(checkedHost, port, checkedShare, remoteDirectory, checkedUsername, password,
+        return new SmbConfiguration(checkedHost, port, checkedShare, remoteDirectory, checkedUsername, resolvedPassword,
                 domain, Duration.ofSeconds(connectTimeoutSeconds), Duration.ofSeconds(socketTimeoutSeconds),
                 requireSigning, requireEncryption);
     }
 
     public BackupOptions backupOptions() {
+        if (deleteLocalAfterUpload && verification != VerificationPolicy.SHA256) {
+            throw new IllegalStateException("backup.delete_local_after_upload requires SHA256 verification");
+        }
         return new BackupOptions(6, verification, ExtractionLimits.defaults());
     }
 
@@ -85,6 +99,6 @@ public record SmbAddonSettings(
     public String toString() {
         return "SmbAddonSettings[host=" + host + ", port=" + port + ", share=" + share + ", directory=" + directory
                 + ", username=" + username + ", passwordEnvironmentVariable=" + passwordEnvironmentVariable
-                + ", credentials=<environment supplied>]";
+                + ", password=<redacted>, credentials=<redacted>, deleteLocalAfterUpload=" + deleteLocalAfterUpload + "]";
     }
 }

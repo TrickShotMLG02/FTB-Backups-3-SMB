@@ -94,6 +94,136 @@ class SmbArchivalWorkflowTest {
         assertEquals("existing", Files.readString(archive));
     }
 
+    @Test
+    void deletesOnlyTheCreatedLocalArchiveAfterRemoteSha256Publication() throws Exception {
+        Path source = Files.writeString(temp.resolve("source-delete.txt"), "remote verified");
+        Path archive = temp.resolve("backups/delete.zip");
+        LocalStorage storage = new LocalStorage(temp.resolve("remote-delete"));
+        SmbArchivalWorkflow workflow = workflow(() -> settings(true, VerificationPolicy.SHA256), key -> "password", config -> storage);
+
+        long result = workflow.createArchive(archive, new MapBuilder().add(source, "source.txt").values(), 5, null, null);
+
+        assertFalse(Files.exists(archive));
+        assertEquals(1, storage.closeCalls);
+        assertTrue(storage.exists(RemotePath.of("delete.zip")));
+        assertEquals(Files.size(storage.file("delete.zip")), result);
+    }
+
+    @Test
+    void failedPublicationRetainsLocalArchiveWhenDeletionIsEnabled() throws Exception {
+        Path source = Files.writeString(temp.resolve("source-fail-delete.txt"), "retain");
+        Path archive = temp.resolve("backups/failed-delete.zip");
+        LocalStorage storage = new LocalStorage(temp.resolve("remote-fail-delete"));
+        storage.failMove = true;
+        SmbArchivalWorkflow workflow = workflow(() -> settings(true, VerificationPolicy.SHA256), key -> "password", config -> storage);
+
+        assertThrows(IOException.class, () -> workflow.createArchive(archive,
+                new MapBuilder().add(source, "source.txt").values(), 5, null, null));
+
+        assertTrue(Files.isRegularFile(archive));
+        assertFalse(storage.files().stream().anyMatch(name -> name.endsWith(".part")));
+    }
+
+    @Test
+    void rejectsNonSha256DeletionBeforeCreatingTheLocalArchive() {
+        Path archive = temp.resolve("backups/no-delete.zip");
+        SmbArchivalWorkflow workflow = workflow(() -> settings(true, VerificationPolicy.SIZE), key -> "password",
+                config -> { throw new AssertionError("storage should not open"); });
+        assertThrows(IllegalStateException.class, () -> workflow.createArchive(archive, java.util.Map.of(), 5, null, null));
+        assertFalse(Files.exists(archive));
+    }
+
+    @Test
+    void changedLocalPathIsPreservedAfterRemotePublicationAndCleanupWarningIsObservable() throws Exception {
+        Path source = Files.writeString(temp.resolve("source-replace.txt"), "uploaded data");
+        Path archive = temp.resolve("backups/replaced.zip");
+        LocalStorage storage = new LocalStorage(temp.resolve("remote-replaced"));
+        storage.afterMove = () -> {
+            try {
+                Files.delete(archive);
+                Files.writeString(archive, "replacement created during upload");
+            } catch (IOException e) { throw new RuntimeException(e); }
+        };
+        List<String> logs = new ArrayList<>();
+        SmbArchivalWorkflow workflow = workflow(() -> settings(true, VerificationPolicy.SHA256), key -> "password", config -> storage);
+
+        assertTrue(workflow.createArchive(archive, new MapBuilder().add(source, "source.txt").values(), 5,
+                null, logs::add) > 0);
+
+        assertEquals("replacement created during upload", Files.readString(archive));
+        assertTrue(logs.stream().anyMatch(message -> message.contains("path changed")));
+        assertTrue(storage.exists(RemotePath.of("replaced.zip")));
+    }
+
+    @Test
+    void replacementBeforeUploadIsNotDeletedByLocalCleanup() throws Exception {
+        Path source = Files.writeString(temp.resolve("source-before-upload.txt"), "created archive contents");
+        Path archive = temp.resolve("backups/replaced-before-upload.zip");
+        LocalStorage storage = new LocalStorage(temp.resolve("remote-replaced-before-upload"));
+        List<String> logs = new ArrayList<>();
+        SmbArchivalWorkflow workflow = workflow(() -> settings(true, VerificationPolicy.SHA256), key -> "password", config -> {
+            try {
+                Files.writeString(archive, "external replacement before upload");
+            } catch (IOException e) {
+                throw new StorageException("Could not replace the test archive", e);
+            }
+            return storage;
+        });
+
+        assertThrows(IOException.class, () -> workflow.createArchive(archive,
+                new MapBuilder().add(source, "source.txt").values(), 5, null, logs::add));
+
+        assertEquals("external replacement before upload", Files.readString(archive));
+        assertFalse(storage.exists(RemotePath.of("replaced-before-upload.zip")));
+        assertTrue(logs.stream().anyMatch(message -> message.contains("replication failed")));
+    }
+
+    @Test
+    void closesStorageBeforeDeletingLocalArchiveAndRetainsItWhenCloseFails() throws Exception {
+        Path source = Files.writeString(temp.resolve("source-close.txt"), "close failure");
+        Path archive = temp.resolve("backups/close-failure.zip");
+        LocalStorage storage = new LocalStorage(temp.resolve("remote-close"));
+        storage.failClose = true;
+        SmbArchivalWorkflow workflow = workflow(() -> settings(true, VerificationPolicy.SHA256), key -> "password", config -> storage);
+
+        assertThrows(IOException.class, () -> workflow.createArchive(archive,
+                new MapBuilder().add(source, "source.txt").values(), 5, null, null));
+
+        assertTrue(Files.isRegularFile(archive));
+        assertTrue(storage.exists(RemotePath.of("close-failure.zip")));
+        assertEquals(1, storage.closeCalls);
+    }
+
+    @Test
+    void preservesLocalArchiveWhenRemoteRenameOutcomeIsUncertain() throws Exception {
+        Path source = Files.writeString(temp.resolve("source-uncertain.txt"), "ambiguous");
+        Path archive = temp.resolve("backups/uncertain.zip");
+        LocalStorage storage = new LocalStorage(temp.resolve("remote-uncertain"));
+        storage.failAfterMove = true;
+        SmbArchivalWorkflow workflow = workflow(() -> settings(true, VerificationPolicy.SHA256), key -> "password", config -> storage);
+
+        assertThrows(StorageException.class, () -> workflow.createArchive(archive,
+                new MapBuilder().add(source, "source.txt").values(), 5, null, null));
+
+        assertTrue(Files.isRegularFile(archive));
+        assertTrue(storage.exists(RemotePath.of("uncertain.zip")));
+    }
+
+    @Test
+    void refusesToArchiveTheCredentialBearingConfigBeforeCreatingZip() throws Exception {
+        Path configDirectory = Files.createDirectories(temp.resolve("config"));
+        Path secretConfig = Files.writeString(configDirectory.resolve("ftbbackupssmb.toml"), "password = 'secret'");
+        Path archive = temp.resolve("backups/config.zip");
+        SmbArchivalWorkflow workflow = new SmbArchivalWorkflow(() -> settings(), key -> "password",
+                config -> { throw new AssertionError("storage should not open"); }, () -> secretConfig);
+
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> workflow.createArchive(
+                archive, new MapBuilder().add(secretConfig, "config/ftbbackupssmb.toml").values(), 5, null, null));
+
+        assertTrue(failure.getMessage().contains("remove it from extra_files"));
+        assertFalse(Files.exists(archive));
+    }
+
     private static SmbArchivalWorkflow workflow(Supplier<SmbAddonSettings> settings,
                                                 Function<String, String> environment,
                                                 SmbArchivalWorkflow.StorageFactory factory) {
@@ -101,8 +231,12 @@ class SmbArchivalWorkflowTest {
     }
 
     private static SmbAddonSettings settings() {
-        return new SmbAddonSettings("server", 445, "share", "backups", "", "backup", "TEST_PASSWORD",
-                5, 15, false, false, VerificationPolicy.SHA256);
+        return settings(false, VerificationPolicy.SHA256);
+    }
+
+    private static SmbAddonSettings settings(boolean deleteLocal, VerificationPolicy verification) {
+        return new SmbAddonSettings("server", 445, "share", "backups", "", "backup", "TEST_PASSWORD", "",
+                5, 15, false, false, verification, deleteLocal);
     }
 
     private static LocalStorage openLocalStorage(Path root) throws StorageException {
@@ -120,6 +254,9 @@ class SmbArchivalWorkflowTest {
         private final Path root;
         private int closeCalls;
         private boolean failMove;
+        private boolean failAfterMove;
+        private boolean failClose;
+        private Runnable afterMove;
         private LocalStorage(Path root) throws IOException { this.root = Files.createDirectories(root); }
         private Path file(String name) { return root.resolve(name); }
         private Path resolve(RemotePath path) { Path result = root; for (String segment : path.segments()) result = result.resolve(segment); return result; }
@@ -167,9 +304,16 @@ class SmbArchivalWorkflowTest {
         @Override public void move(RemotePath source, RemotePath target) throws StorageException { move(source, target, false); }
         @Override public void move(RemotePath source, RemotePath target, boolean overwrite) throws StorageException {
             if (failMove) throw new StorageException(StorageException.Kind.CONNECTION_FAILED, "move failed", null);
-            try { Files.move(resolve(source), resolve(target), overwrite ? new StandardCopyOption[]{StandardCopyOption.REPLACE_EXISTING} : new StandardCopyOption[]{}); }
+            try {
+                Files.move(resolve(source), resolve(target), overwrite ? new StandardCopyOption[]{StandardCopyOption.REPLACE_EXISTING} : new StandardCopyOption[]{});
+                if (failAfterMove) throw new StorageException(StorageException.Kind.CONNECTION_FAILED, "connection lost after move", null);
+                if (afterMove != null) afterMove.run();
+            } catch (StorageException e) { throw e; }
             catch (IOException e) { throw new StorageException("move failed", e); }
         }
-        @Override public void close() { closeCalls++; }
+        @Override public void close() throws StorageException {
+            closeCalls++;
+            if (failClose) throw new StorageException(StorageException.Kind.CONNECTION_FAILED, "close failed", null);
+        }
     }
 }
