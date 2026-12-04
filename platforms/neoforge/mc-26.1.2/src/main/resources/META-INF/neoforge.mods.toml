@@ -1,11 +1,11 @@
 modLoader="javafml"
 loaderVersion="[4,)"
-license="UNLICENSED"
+license="Apache-2.0"
 [[mods]]
 modId="ftbbackupssmb"
 version="${version}"
-displayName="FTB Backups SMB"
-description="Replicates FTB Backups 3 ZIP archives to SMB shares."
+displayName="FTBBackupsSMB"
+description="Unofficial FTB Backups 3 addon providing native SMB storage."
 [[dependencies.ftbbackupssmb]]
 modId="neoforge"
 type="required"

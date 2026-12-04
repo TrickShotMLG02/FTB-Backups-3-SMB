@@ -1,6 +1,6 @@
-# FTB Backups SMB
+# FTBBackupsSMB
 
-FTB Backups SMB adds native SMB storage to FTB Backups 3. It creates the local ZIP once, then verifies and publishes that archive to an SMB share without requiring an operating-system SMB mount.
+FTBBackupsSMB is an unofficial addon for FTB Backups 3. It adds native SMB storage by creating the local ZIP once, then verifying and publishing that archive to an SMB share without requiring an operating-system SMB mount. The project is licensed under [Apache-2.0](LICENSE); bundled dependencies retain their own licenses and notices.
 
 ## Compatibility
 
