@@ -1,0 +1,32 @@
+modLoader="javafml"
+loaderVersion="[4,)"
+license="UNLICENSED"
+[[mods]]
+modId="ftbbackupssmb"
+version="${version}"
+displayName="FTB Backups SMB"
+description="Replicates FTB Backups 3 ZIP archives to SMB shares."
+[[dependencies.ftbbackupssmb]]
+modId="neoforge"
+type="required"
+versionRange="[21.11.48,)"
+ordering="NONE"
+side="BOTH"
+[[dependencies.ftbbackupssmb]]
+modId="ftbbackups3"
+type="required"
+versionRange="[21.11.0,)"
+ordering="AFTER"
+side="BOTH"
+[[dependencies.ftbbackupssmb]]
+modId="ftblibrary"
+type="required"
+versionRange="[2111.1.0,)"
+ordering="AFTER"
+side="BOTH"
+[[dependencies.ftbbackupssmb]]
+modId="minecraft"
+type="required"
+versionRange="[1.21.11,1.22)"
+ordering="NONE"
+side="BOTH"
