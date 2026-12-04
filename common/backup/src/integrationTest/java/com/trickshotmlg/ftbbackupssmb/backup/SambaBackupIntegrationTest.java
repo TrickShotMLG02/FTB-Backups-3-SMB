@@ -171,10 +171,14 @@ class SambaBackupIntegrationTest {
             assertEquals(managed.get(2).sha256(), verified.actualSha256().orElseThrow());
             assertEquals(recordsBefore, records.list());
             assertEquals(filesBefore, remoteListing(reopened, directory));
+            for (Map.Entry<String, String> before : hashesBefore.entrySet())
+                assertEquals(before.getValue(), backups.sha256(directory.resolve(before.getKey())), before.getKey());
 
             RemoteBackupEntry unmanaged = inventory.entries().get(2);
             assertEquals(RemoteBackupVerificationResult.Status.UNMANAGED_ARCHIVE,
                     new RemoteBackupVerifier(reopened).verify(directory, unmanaged).status());
+            for (Map.Entry<String, String> before : hashesBefore.entrySet())
+                assertEquals(before.getValue(), backups.sha256(directory.resolve(before.getKey())), before.getKey());
 
             ManagedBackup staleRecord = new ManagedBackup("inventory", RemotePath.of("inventory-missing.zip"),
                     java.time.Instant.parse("2026-04-05T00:00:00Z"), 4, "ab".repeat(32));
