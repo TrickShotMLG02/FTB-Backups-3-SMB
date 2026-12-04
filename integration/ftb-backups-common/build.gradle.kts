@@ -20,6 +20,7 @@ dependencies {
     testRuntimeOnly(libs.junit.launcher)
     add("integrationTestImplementation", libs.testcontainers)
     add("integrationTestImplementation", libs.junit.jupiter)
+    add("integrationTestRuntimeOnly", libs.slf4j.simple)
 }
 
 tasks.test { useJUnitPlatform() }

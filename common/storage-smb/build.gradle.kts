@@ -20,6 +20,7 @@ dependencies {
     add("integrationTestImplementation", libs.testcontainers)
     add("integrationTestImplementation", libs.testcontainers.junit)
     add("integrationTestImplementation", libs.junit.jupiter)
+    add("integrationTestRuntimeOnly", libs.slf4j.simple)
 }
 
 tasks.register<Test>("integrationTest") {

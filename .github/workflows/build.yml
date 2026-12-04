@@ -21,14 +21,24 @@ jobs:
           java-version: '25'
       - uses: gradle/actions/setup-gradle@v4
       - run: ./gradlew clean build test :common:archival:jacocoTestReport :common:backup:jacocoTestReport :common:storage-api:jacocoTestReport :common:storage-smb:jacocoTestReport :integration:ftb-backups-common:jacocoTestReport :platforms:neoforge:mc-1.21.1:jacocoTestReport :platforms:neoforge:mc-26.1.2:jacocoTestReport
-      - run: ./gradlew :common:storage-smb:integrationTest :common:storage-smb:jacocoIntegrationTestReport :common:backup:integrationTest :common:backup:jacocoIntegrationTestReport :integration:ftb-backups-common:integrationTest :integration:ftb-backups-common:jacocoIntegrationTestReport :platforms:neoforge:mc-1.21.1:integrationTest :platforms:neoforge:mc-1.21.1:jacocoIntegrationTestReport :platforms:neoforge:mc-26.1.2:integrationTest :platforms:neoforge:mc-26.1.2:jacocoIntegrationTestReport
+      - name: Diagnose Docker environment
+        run: |
+          docker version || true
+          docker info || true
+          docker context show || true
+          ls -l /var/run/docker.sock || true
+      - name: Run Docker integration tests
+        run: ./gradlew --continue :common:storage-smb:integrationTest :common:storage-smb:jacocoIntegrationTestReport :common:backup:integrationTest :common:backup:jacocoIntegrationTestReport :integration:ftb-backups-common:integrationTest :integration:ftb-backups-common:jacocoIntegrationTestReport :platforms:neoforge:mc-1.21.1:integrationTest :platforms:neoforge:mc-1.21.1:jacocoIntegrationTestReport :platforms:neoforge:mc-26.1.2:integrationTest :platforms:neoforge:mc-26.1.2:jacocoIntegrationTestReport
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: test-and-coverage-reports
           path: |
             **/build/reports/tests/**
+            **/build/test-results/integrationTest/**
             **/build/reports/jacoco/**
+          if-no-files-found: warn
+          retention-days: 14
       - uses: actions/upload-artifact@v4
         if: success()
         with:
