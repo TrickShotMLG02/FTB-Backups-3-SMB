@@ -141,4 +141,15 @@ public final class BackupService {
     private static MessageDigest digest(){try{return MessageDigest.getInstance("SHA-256");}catch(NoSuchAlgorithmException e){throw new AssertionError(e);}}
     private static String hex(byte[] bytes){return HexFormat.of().formatHex(bytes);}
     private static void notify(Consumer<BackupProgress> listener,BackupProgress progress){if(listener!=null)listener.accept(progress);}
+
+    /** Streams a remote file through SHA-256 without buffering it in memory. */
+    public String sha256(RemotePath path) throws IOException {
+        MessageDigest digest = digest();
+        byte[] buffer = new byte[BUFFER];
+        try (InputStream input = storage.openInput(path)) {
+            int count;
+            while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count);
+        }
+        return hex(digest.digest());
+    }
 }
