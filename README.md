@@ -1,6 +1,6 @@
 # FTB Backups SMB
 
-FTB Backups SMB replicates FTB Backups 3 ZIP archives to an SMB share. Verified targets are Minecraft 1.21.1 on NeoForge 21.1.172, Minecraft 1.21.11 on NeoForge 21.11.48, and Minecraft 26.1.2 on NeoForge 26.1.2.130. Install FTB Backups 3, FTB Library, their required dependencies, and this addon on the server and clients that use FTB's backup restoration screen. Use Java 21 for Minecraft 1.21.1 and 1.21.11, and Java 25 for Minecraft 26.1.2. The 1.21.11 target uses the beta releases FTB Backups 3 21.11.0 and FTB Library 2111.1.0.
+FTB Backups SMB replicates FTB Backups 3 ZIP archives to an SMB share. Verified targets are Minecraft 1.21.1 on NeoForge 21.1.172, Minecraft 1.21.11 on NeoForge 21.11.48, and Minecraft 26.1.2 on NeoForge 26.1.2.130. Install FTB Backups 3, FTB Library, their required dependencies, and this addon on the server and clients that use FTB's backup restoration screen. Use Java 21 for Minecraft 1.21.1 and 1.21.11, and Java 25 for Minecraft 26.1.2. Minecraft 1.21.11 support is experimental and uses the beta releases FTB Backups 3 21.11.0 and FTB Library 2111.1.0.
 
 ## Configure
 
