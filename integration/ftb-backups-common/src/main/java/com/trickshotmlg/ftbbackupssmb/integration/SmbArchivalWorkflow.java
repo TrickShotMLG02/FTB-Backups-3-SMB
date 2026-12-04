@@ -95,7 +95,8 @@ public final class SmbArchivalWorkflow {
             RemotePath remote = operationSettings.remotePath(destination.getFileName().toString());
             sendLogSafely(log, "Replicating local backup " + destination.getFileName() + " to SMB with "
                     + operationSettings.verification() + " verification");
-            synchronized (BackupNamespaceLock.lockFor(operationSettings.directoryPath())) {
+            // SMB storage is rooted at the configured directory, so root is the shared namespace key for this handle.
+            synchronized (BackupNamespaceLock.lockFor(RemotePath.of(""))) {
                 com.trickshotmlg.ftbbackupssmb.backup.BackupResult published;
                 try (Storage storage = storageFactory.open(smbConfiguration)) {
                     published = new BackupService(storage).replicate(destination, remote, backupOptions, null);
