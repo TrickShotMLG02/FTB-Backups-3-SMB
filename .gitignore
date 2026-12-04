@@ -5,6 +5,16 @@ build/
 .kotlin
 run/
 logs/
+/world/
+/config/
+/ftbbackups3/
+/server.properties
+/eula.txt
+/ops.json
+/banned-ips.json
+/banned-players.json
+/usercache.json
+/whitelist.json
 *.log
 .env
 .env.*

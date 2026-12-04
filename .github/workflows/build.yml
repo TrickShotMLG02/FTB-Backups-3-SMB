@@ -14,8 +14,8 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v4
-      - run: ./gradlew clean build test :common:archival:jacocoTestReport :common:backup:jacocoTestReport :common:storage-api:jacocoTestReport :common:storage-smb:jacocoTestReport
-      - run: ./gradlew :common:storage-smb:integrationTest :common:storage-smb:jacocoIntegrationTestReport :common:backup:integrationTest :common:backup:jacocoIntegrationTestReport
+      - run: ./gradlew clean build test :common:archival:jacocoTestReport :common:backup:jacocoTestReport :common:storage-api:jacocoTestReport :common:storage-smb:jacocoTestReport :platforms:neoforge:mc-1.21.1:jacocoTestReport
+      - run: ./gradlew :common:storage-smb:integrationTest :common:storage-smb:jacocoIntegrationTestReport :common:backup:integrationTest :common:backup:jacocoIntegrationTestReport :platforms:neoforge:mc-1.21.1:integrationTest :platforms:neoforge:mc-1.21.1:jacocoIntegrationTestReport
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -23,3 +23,9 @@ jobs:
           path: |
             **/build/reports/tests/**
             **/build/reports/jacoco/**
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: ftbbackupssmb-neoforge-mc-1.21.1
+          path: platforms/neoforge/mc-1.21.1/build/libs/*.jar
+          if-no-files-found: error
