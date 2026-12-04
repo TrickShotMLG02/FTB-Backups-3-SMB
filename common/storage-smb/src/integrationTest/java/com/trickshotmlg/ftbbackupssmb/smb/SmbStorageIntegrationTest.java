@@ -66,6 +66,20 @@ class SmbStorageIntegrationTest {
         assertThrows(Exception.class,()->new SmbStorage(new SmbConfiguration(SAMBA.getHost(),SAMBA.getMappedPort(445),"missing",RemotePath.of(""),USER,PASSWORD,"",Duration.ofSeconds(3),Duration.ofSeconds(5),false,false)));
     }
 
+    @Test void repeatedDirectoryEnumerationAcrossShortLivedConnections() throws Exception {
+        RemotePath directory=RemotePath.of("retention-enumeration");
+        try(SmbStorage storage=open()) {
+            storage.createDirectories(directory);
+            try(var out=storage.openOutput(directory.resolve("record"))) { out.write(1); }
+        }
+
+        for(int i=0;i<5;i++) {
+            try(SmbStorage storage=open()) {
+                assertTrue(storage.list(directory).stream().anyMatch(item -> item.path().equals(directory.resolve("record"))));
+            }
+        }
+    }
+
     @Test void rejectsBadCredentials() {
         assertThrows(Exception.class,()->new SmbStorage(new SmbConfiguration(SAMBA.getHost(),SAMBA.getMappedPort(445),"backups",RemotePath.of(""),USER,"wrong","",Duration.ofSeconds(3),Duration.ofSeconds(5),false,false)));
     }

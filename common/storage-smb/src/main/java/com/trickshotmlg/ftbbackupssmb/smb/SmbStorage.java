@@ -43,6 +43,9 @@ public final class SmbStorage implements Storage {
         var smbConfig = SmbConfig.builder()
                 .withSigningRequired(config.signingRequired())
                 .withEncryptData(config.encryptionRequired())
+                // These sessions are short-lived. SMBJ's directory lease cache keeps directory handles
+                // until connection teardown, after the share has already closed, producing failed closes.
+                .withDirectoryLeasingEnabled(false)
                 .withTimeout(config.readTimeout().toMillis(), TimeUnit.MILLISECONDS)
                 .withSoTimeout(config.readTimeout().toMillis(), TimeUnit.MILLISECONDS)
                 .withSocketFactory(new TimedSocketFactory(config.connectTimeout().toMillis())).build();
