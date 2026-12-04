@@ -10,6 +10,7 @@ public record RetentionPolicy(String ownerId, int maxBackups, int maxAgeDays, lo
                 || ownerId.equalsIgnoreCase("PRN") || ownerId.equalsIgnoreCase("AUX")
                 || ownerId.equalsIgnoreCase("NUL") || ownerId.matches("(?i)(COM|LPT)[1-9]"))
             throw new IllegalArgumentException("retention.owner_id must be a portable identifier (letters, digits, _ or -)");
+        ownerId = ownerId.toLowerCase(java.util.Locale.ROOT);
         if (maxBackups < 0 || maxAgeDays < 0 || maxTotalSizeGib < 0) throw new IllegalArgumentException("Retention limits cannot be negative");
         if (maxBackups == 0 && maxAgeDays == 0 && maxTotalSizeGib == 0) throw new IllegalArgumentException("At least one retention limit must be enabled");
     }

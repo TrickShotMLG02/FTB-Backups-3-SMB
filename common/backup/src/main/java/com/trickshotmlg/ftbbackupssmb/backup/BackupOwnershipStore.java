@@ -1,0 +1,136 @@
+package com.trickshotmlg.ftbbackupssmb.backup;
+
+import com.trickshotmlg.ftbbackupssmb.storage.*;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.security.*;
+import java.time.Instant;
+import java.util.*;
+
+/** Persists strict versioned ownership records beneath an archive directory. Borrows and never closes storage. */
+public final class BackupOwnershipStore {
+    private static final int MAX_RECORD_BYTES = 4096;
+    private final Storage storage;
+    private final RemotePath archiveDirectory;
+    private final String owner;
+
+    public BackupOwnershipStore(Storage storage, RemotePath archiveDirectory, String ownerId) {
+        this.storage = Objects.requireNonNull(storage);
+        this.archiveDirectory = Objects.requireNonNull(archiveDirectory);
+        this.owner = new RetentionPolicy(ownerId, 1, 0, 0).ownerId();
+    }
+
+    /** Publishes metadata only after the caller has verified and finalized the associated archive. Never overwrites. */
+    public void publish(ManagedBackup record) throws IOException {
+        validateOwner(record);
+        RemotePath directory = ownerDirectory();
+        storage.createDirectories(directory);
+        RemotePath target = recordPath(directory, record.archive());
+        if (storage.exists(target)) throw new StorageException(StorageException.Kind.ALREADY_EXISTS, "Backup ownership record already exists", null);
+        RemotePath temporary = directory.resolve("." + UUID.randomUUID() + ".record.part");
+        Exception primary = null;
+        try {
+            byte[] data = encode(record);
+            try (OutputStream output = storage.openOutput(temporary, false)) { output.write(data); }
+            storage.move(temporary, target, false);
+        } catch (IOException | RuntimeException failure) {
+            primary = failure;
+            throw failure;
+        } finally {
+            try { if (storage.exists(temporary)) storage.delete(temporary); }
+            catch (Exception cleanup) { if (primary != null) primary.addSuppressed(cleanup); else if (cleanup instanceof IOException io) throw io; else throw cleanup; }
+        }
+    }
+
+    /** Reads one record, returning empty only when the record itself is absent. */
+    public Optional<ManagedBackup> read(RemotePath archive) throws IOException {
+        RemotePath path = recordPath(ownerDirectory(), archive);
+        Optional<FileMetadata> metadata = storage.metadata(path);
+        if (metadata.isEmpty()) return Optional.empty();
+        if (metadata.get().directory() || metadata.get().size() > MAX_RECORD_BYTES) throw new IOException("Invalid or oversized ownership record");
+        try (InputStream input = storage.openInput(path)) {
+            byte[] bytes = input.readNBytes(MAX_RECORD_BYTES + 1);
+            if (bytes.length > MAX_RECORD_BYTES || input.read() != -1) throw new IOException("Ownership record exceeds size limit");
+            ManagedBackup record = decode(bytes);
+            validateOwner(record);
+            if (!record.archive().equals(archive) || !path.equals(recordPath(ownerDirectory(), record.archive()))) throw new IOException("Ownership record identity mismatch");
+            return Optional.of(record);
+        }
+    }
+
+    /** Returns a complete validated owner inventory; any malformed record or enumeration failure aborts the scan. */
+    public List<ManagedBackup> list() throws IOException {
+        RemotePath directory = ownerDirectory();
+        if (!storage.exists(directory)) return List.of();
+        Map<RemotePath, ManagedBackup> found = new HashMap<>();
+        for (FileMetadata entry : storage.list(directory)) {
+            String filename = entry.path().segments().get(entry.path().segments().size() - 1);
+            if (filename.endsWith(".part") || filename.startsWith(".")) continue;
+            if (!filename.endsWith(".record") || entry.directory()) throw new IOException("Unexpected entry in ownership metadata directory");
+            if (entry.size() > MAX_RECORD_BYTES) throw new IOException("Oversized ownership record");
+            RemotePath archive = findArchiveForRecord(filename);
+            ManagedBackup record = read(archive).orElseThrow(() -> new IOException("Ownership record disappeared during inventory scan"));
+            if (found.putIfAbsent(record.archive(), record) != null) throw new IOException("Conflicting ownership records for archive");
+        }
+        return found.values().stream().sorted(Comparator.comparing(ManagedBackup::completedAt).thenComparing(b -> b.archive().toString())).toList();
+    }
+
+    /** Removes only the selected ownership record; the referenced archive is never touched. */
+    public void remove(RemotePath archive) throws IOException {
+        Optional<ManagedBackup> existing = read(archive);
+        if (existing.isPresent()) storage.delete(recordPath(ownerDirectory(), archive));
+    }
+
+    private RemotePath findArchiveForRecord(String filename) throws IOException {
+        for (FileMetadata candidate : storage.list(archiveDirectory)) {
+            if (!candidate.directory() && candidate.path().segments().size() == archiveDirectory.segments().size() + 1) {
+                RemotePath archive = RemotePath.of(candidate.path().segments().get(candidate.path().segments().size() - 1));
+                if (recordPath(ownerDirectory(), archive).segments().get(recordPath(ownerDirectory(), archive).segments().size() - 1).equals(filename)) return archive;
+            }
+        }
+        throw new IOException("Ownership record filename does not identify a direct-child archive");
+    }
+
+    private RemotePath ownerDirectory() { return archiveDirectory.resolve(".ftbbackupssmb").resolve(owner); }
+    private static RemotePath recordPath(RemotePath directory, RemotePath archive) {
+        String name = archive.segments().size() == 1 ? archive.toString() : "";
+        if (name.isEmpty()) throw new IllegalArgumentException("Archive must be a direct-child filename");
+        return directory.resolve(sha256(name.getBytes(StandardCharsets.UTF_8)) + ".record");
+    }
+    private void validateOwner(ManagedBackup record) throws IOException {
+        if (!owner.equalsIgnoreCase(record.ownerId())) throw new IOException("Ownership record belongs to a different owner");
+        if (record.archive().segments().size() != 1) throw new IOException("Ownership record archive is outside configured directory");
+    }
+
+    private static byte[] encode(ManagedBackup record) {
+        String text = "schemaVersion=1\nownerId=" + record.ownerId() + "\narchive="
+                + Base64.getUrlEncoder().withoutPadding().encodeToString(record.archive().toString().getBytes(StandardCharsets.UTF_8))
+                + "\ncompletedAt=" + record.completedAt() + "\nsizeBytes=" + record.size() + "\nsha256=" + record.sha256() + "\n";
+        return text.getBytes(StandardCharsets.UTF_8);
+    }
+    private static ManagedBackup decode(byte[] bytes) throws IOException {
+        String text = new String(bytes, StandardCharsets.UTF_8);
+        String[] lines = text.split("\\n", -1);
+        if (lines.length != 7 || !lines[6].isEmpty()) throw new IOException("Malformed ownership record");
+        Map<String, String> fields = new LinkedHashMap<>();
+        for (int i = 0; i < 6; i++) {
+            int equals = lines[i].indexOf('=');
+            if (equals <= 0 || fields.putIfAbsent(lines[i].substring(0, equals), lines[i].substring(equals + 1)) != null) throw new IOException("Malformed or duplicate ownership field");
+        }
+        if (!fields.keySet().equals(new LinkedHashSet<>(List.of("schemaVersion", "ownerId", "archive", "completedAt", "sizeBytes", "sha256")))) throw new IOException("Unexpected ownership fields");
+        try {
+            if (!"1".equals(fields.get("schemaVersion"))) throw new IOException("Unsupported ownership schema version");
+            String archive = new String(Base64.getUrlDecoder().decode(fields.get("archive")), StandardCharsets.UTF_8);
+            if (!Base64.getUrlEncoder().withoutPadding().encodeToString(archive.getBytes(StandardCharsets.UTF_8)).equals(fields.get("archive"))) throw new IOException("Noncanonical archive encoding");
+            long size = Long.parseLong(fields.get("sizeBytes"));
+            if (size < 0 || !fields.get("sizeBytes").equals(Long.toString(size))) throw new IOException("Invalid archive size");
+            Instant completed = Instant.parse(fields.get("completedAt"));
+            if (!completed.toString().equals(fields.get("completedAt"))) throw new IOException("Timestamp must be canonical UTC");
+            return new ManagedBackup(fields.get("ownerId"), RemotePath.of(archive), completed, size, fields.get("sha256").toLowerCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) { throw new IOException("Invalid ownership record", e); }
+    }
+    private static String sha256(byte[] input) {
+        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(input)); }
+        catch (NoSuchAlgorithmException e) { throw new AssertionError(e); }
+    }
+}

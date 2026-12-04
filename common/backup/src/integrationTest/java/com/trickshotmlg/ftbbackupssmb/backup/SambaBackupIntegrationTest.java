@@ -59,6 +59,25 @@ class SambaBackupIntegrationTest {
         }
     }
 
+    @Test void ownershipRecordsPersistAcrossConnectionsAndNeverDeleteArchives() throws Exception {
+        RemotePath archive = RemotePath.of("owned.zip");
+        ManagedBackup record;
+        try (SmbStorage storage = storage()) {
+            BackupResult result = new BackupService(storage).create(ArchiveManifest.empty(), archive, BackupOptions.defaults(), null);
+            record = new ManagedBackup("samba-test", archive, java.time.Instant.now(), result.archiveResult().archiveBytes(), result.sha256());
+            new BackupOwnershipStore(storage, RemotePath.of(""), "Samba-Test").publish(record);
+        }
+        try (SmbStorage reopened = storage()) {
+            BackupOwnershipStore owner = new BackupOwnershipStore(reopened, RemotePath.of(""), "samba-test");
+            assertEquals(record, owner.read(archive).orElseThrow());
+            assertEquals(List.of(record), owner.list());
+            assertTrue(new BackupOwnershipStore(reopened, RemotePath.of(""), "different").list().isEmpty());
+            assertThrows(Exception.class, () -> owner.publish(record));
+            owner.remove(archive);
+            assertTrue(reopened.exists(archive));
+        }
+    }
+
     private static void assertTreeEquals(Path source,Path restored)throws Exception {
         try(var walk=Files.walk(source)) {
             for(Path path:walk.toList()) {Path rel=source.relativize(path),actual=restored.resolve(rel.toString());assertTrue(Files.exists(actual),rel.toString());
