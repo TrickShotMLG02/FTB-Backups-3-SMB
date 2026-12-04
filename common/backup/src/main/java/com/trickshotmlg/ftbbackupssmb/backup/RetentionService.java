@@ -4,19 +4,16 @@ import com.trickshotmlg.ftbbackupssmb.storage.*;
 import java.io.IOException;
 import java.time.*;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 
 /** Executes verified pruning for one exclusive owner/directory scope. Storage is borrowed. */
 public final class RetentionService {
-    private static final Map<String, Object> LOCKS = new ConcurrentHashMap<>();
     private final Storage storage;
     public RetentionService(Storage storage) { this.storage = Objects.requireNonNull(storage); }
 
     /** Retention is safe only when this process exclusively owns the configured scope; SMB path operations are not atomic identity locks. */
     public RetentionResult execute(RemotePath archiveDirectory, RetentionPolicy policy, ManagedBackup current, Instant now) throws IOException {
         Objects.requireNonNull(archiveDirectory); Objects.requireNonNull(policy); Objects.requireNonNull(current); Objects.requireNonNull(now);
-        String scope = archiveDirectory.toString().toLowerCase(Locale.ROOT).replaceAll("[ .]+$", "");
-        synchronized (LOCKS.computeIfAbsent(scope, ignored -> new Object())) {
+        synchronized (BackupNamespaceLock.lockFor(archiveDirectory)) {
             BackupOwnershipStore store = new BackupOwnershipStore(storage, archiveDirectory, policy.ownerId());
             ManagedBackup registered = store.read(current.archive()).orElseThrow(() -> new IOException("Current backup has no ownership record; retention was not run"));
             if (!registered.equals(current)) throw new IOException("Current backup ownership record does not match the published backup");

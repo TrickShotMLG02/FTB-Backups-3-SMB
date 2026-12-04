@@ -21,6 +21,11 @@ public final class SmbModConfig {
     private static final ModConfigSpec.BooleanValue REQUIRE_ENCRYPTION;
     private static final ModConfigSpec.ConfigValue<String> VERIFICATION;
     private static final ModConfigSpec.BooleanValue DELETE_LOCAL_AFTER_UPLOAD;
+    private static final ModConfigSpec.BooleanValue RETENTION_ENABLED;
+    private static final ModConfigSpec.ConfigValue<String> RETENTION_OWNER;
+    private static final ModConfigSpec.IntValue RETENTION_COUNT;
+    private static final ModConfigSpec.IntValue RETENTION_AGE;
+    private static final ModConfigSpec.LongValue RETENTION_SIZE;
 
     static {
         ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
@@ -51,6 +56,13 @@ public final class SmbModConfig {
         DELETE_LOCAL_AFTER_UPLOAD = builder.comment("Delete the newly created local archive after successful remote SHA-256 verification and publication.")
                 .define("delete_local_after_upload", false);
         builder.pop();
+        builder.push("retention");
+        RETENTION_ENABLED = builder.define("enabled", false);
+        RETENTION_OWNER = builder.comment("Stable lowercase ASCII owner ID for this server's remote backup collection.").define("owner_id", "");
+        RETENTION_COUNT = builder.defineInRange("max_backups", 20, 0, Integer.MAX_VALUE);
+        RETENTION_AGE = builder.defineInRange("max_age_days", 0, 0, Integer.MAX_VALUE);
+        RETENTION_SIZE = builder.defineInRange("max_total_size_gib", 0L, 0L, Long.MAX_VALUE);
+        builder.pop();
         SPEC = builder.build();
     }
 
@@ -66,6 +78,7 @@ public final class SmbModConfig {
         }
         return new SmbAddonSettings(HOST.get(), PORT.get(), SHARE.get(), DIRECTORY.get(), DOMAIN.get(), USERNAME.get(),
                 PASSWORD_ENV.get(), PASSWORD.get(), CONNECT_TIMEOUT.get(), SOCKET_TIMEOUT.get(), REQUIRE_SIGNING.get(),
-                REQUIRE_ENCRYPTION.get(), verification, DELETE_LOCAL_AFTER_UPLOAD.get());
+                REQUIRE_ENCRYPTION.get(), verification, DELETE_LOCAL_AFTER_UPLOAD.get(), RETENTION_ENABLED.get(),
+                RETENTION_OWNER.get(), RETENTION_COUNT.get(), RETENTION_AGE.get(), RETENTION_SIZE.get());
     }
 }

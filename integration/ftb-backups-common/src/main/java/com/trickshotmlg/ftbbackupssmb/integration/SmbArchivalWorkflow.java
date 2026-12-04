@@ -6,6 +6,12 @@ import com.trickshotmlg.ftbbackupssmb.archival.ArchiveResult;
 import com.trickshotmlg.ftbbackupssmb.archival.ExtractionLimits;
 import com.trickshotmlg.ftbbackupssmb.archival.ZipArchives;
 import com.trickshotmlg.ftbbackupssmb.backup.BackupService;
+import com.trickshotmlg.ftbbackupssmb.backup.BackupNamespaceLock;
+import com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore;
+import com.trickshotmlg.ftbbackupssmb.backup.ManagedBackup;
+import com.trickshotmlg.ftbbackupssmb.backup.RetentionService;
+import com.trickshotmlg.ftbbackupssmb.backup.RetentionResult;
+import com.trickshotmlg.ftbbackupssmb.backup.RetentionPolicy;
 import com.trickshotmlg.ftbbackupssmb.smb.SmbConfiguration;
 import com.trickshotmlg.ftbbackupssmb.storage.RemotePath;
 import com.trickshotmlg.ftbbackupssmb.storage.Storage;
@@ -89,23 +95,36 @@ public final class SmbArchivalWorkflow {
             RemotePath remote = operationSettings.remotePath(destination.getFileName().toString());
             sendLogSafely(log, "Replicating local backup " + destination.getFileName() + " to SMB with "
                     + operationSettings.verification() + " verification");
-            try (Storage storage = storageFactory.open(smbConfiguration)) {
-                var published = new BackupService(storage).replicate(destination, remote, backupOptions, null);
-                if (operationSettings.deleteLocalAfterUpload() && localIdentity != null) {
-                    localIdentity = localIdentity.withRemoteDigest(published.sha256());
+            synchronized (BackupNamespaceLock.lockFor(operationSettings.directoryPath())) {
+                com.trickshotmlg.ftbbackupssmb.backup.BackupResult published;
+                try (Storage storage = storageFactory.open(smbConfiguration)) {
+                    published = new BackupService(storage).replicate(destination, remote, backupOptions, null);
+                } catch (Exception failure) {
+                    sendLogSafely(log, "SMB replication failed for local backup " + destination.getFileName() + " (" + failure.getClass().getSimpleName() + ")");
+                    throw failure;
                 }
-            } catch (Exception failure) {
-                sendLogSafely(log, "SMB replication failed for local backup " + destination.getFileName() + " ("
-                        + failure.getClass().getSimpleName() + ")");
-                throw failure;
-            }
-            sendLogSafely(log, "Published verified SMB backup " + remote);
-            if (operationSettings.deleteLocalAfterUpload()) {
-                String cleanupIssue = deleteOwnedArchive(destination, localIdentity);
-                if (cleanupIssue != null) {
-                    sendLogSafely(log, "Remote backup succeeded, but local archive cleanup did not: " + cleanupIssue);
-                } else {
-                    sendLogSafely(log, "Removed local archive after SHA-256 verified SMB publication: " + destination.getFileName());
+                if (operationSettings.deleteLocalAfterUpload() && localIdentity != null) localIdentity = localIdentity.withRemoteDigest(published.sha256());
+                sendLogSafely(log, "Published verified SMB backup " + remote);
+                if (operationSettings.deleteLocalAfterUpload()) {
+                    String cleanupIssue = deleteOwnedArchive(destination, localIdentity);
+                    if (cleanupIssue != null) sendLogSafely(log, "Remote backup succeeded, but local archive cleanup did not: " + cleanupIssue);
+                    else sendLogSafely(log, "Removed local archive after SHA-256 verified SMB publication: " + destination.getFileName());
+                }
+                RetentionPolicy policy = null;
+                try { policy = operationSettings.retentionPolicy(); }
+                catch (RuntimeException invalid) { sendLogSafely(log, "Remote retention configuration is invalid; retention was not run: " + invalid.getMessage()); }
+                if (policy != null) {
+                    ManagedBackup managed = new ManagedBackup(policy.ownerId(), remote, java.time.Instant.now(),
+                            published.archiveResult().archiveBytes(), published.sha256());
+                    try (Storage storage = storageFactory.open(smbConfiguration)) {
+                        BackupOwnershipStore ownership = new BackupOwnershipStore(storage, RemotePath.of(""), policy.ownerId());
+                        ownership.publish(managed);
+                        RetentionResult retained = new RetentionService(storage).execute(RemotePath.of(""), policy, managed, java.time.Instant.now());
+                        sendLogSafely(log, "Remote retention completed: deleted " + retained.deleted().size() + " backup(s), reclaimed " + retained.reclaimedBytes() + " bytes"
+                                + (retained.limitsSatisfied() ? "" : "; limits remain unmet while protected backups are retained"));
+                    } catch (Exception retentionFailure) {
+                        sendLogSafely(log, "Remote backup succeeded, but retention did not complete: " + retentionFailure.getClass().getSimpleName());
+                    }
                 }
             }
             return created.archiveBytes();

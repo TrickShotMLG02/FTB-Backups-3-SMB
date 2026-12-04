@@ -3,6 +3,7 @@ package com.trickshotmlg.ftbbackupssmb.integration;
 import com.trickshotmlg.ftbbackupssmb.archival.ExtractionLimits;
 import com.trickshotmlg.ftbbackupssmb.backup.BackupOptions;
 import com.trickshotmlg.ftbbackupssmb.backup.VerificationPolicy;
+import com.trickshotmlg.ftbbackupssmb.backup.RetentionPolicy;
 import com.trickshotmlg.ftbbackupssmb.smb.SmbConfiguration;
 import com.trickshotmlg.ftbbackupssmb.storage.RemotePath;
 import java.time.Duration;
@@ -24,7 +25,16 @@ public record SmbAddonSettings(
         boolean requireSigning,
         boolean requireEncryption,
         VerificationPolicy verification,
-        boolean deleteLocalAfterUpload) {
+        boolean deleteLocalAfterUpload,
+        boolean retentionEnabled, String retentionOwnerId, int retentionMaxBackups,
+        int retentionMaxAgeDays, long retentionMaxTotalSizeGib) {
+
+    public SmbAddonSettings(String host, int port, String share, String directory, String domain, String username,
+            String passwordEnvironmentVariable, String password, int connectTimeoutSeconds, int socketTimeoutSeconds,
+            boolean requireSigning, boolean requireEncryption, VerificationPolicy verification, boolean deleteLocalAfterUpload) {
+        this(host, port, share, directory, domain, username, passwordEnvironmentVariable, password, connectTimeoutSeconds,
+                socketTimeoutSeconds, requireSigning, requireEncryption, verification, deleteLocalAfterUpload, false, "", 20, 0, 0);
+    }
 
     public SmbAddonSettings {
         Objects.requireNonNull(host);
@@ -80,6 +90,13 @@ public record SmbAddonSettings(
         return new BackupOptions(6, verification, ExtractionLimits.defaults());
     }
 
+    /** Validates optional retention only when a successful backup is ready to register. */
+    public RetentionPolicy retentionPolicy() {
+        if (!retentionEnabled) return null;
+        if (verification != VerificationPolicy.SHA256) throw new IllegalStateException("retention.enabled requires backup.verification = SHA256");
+        return new RetentionPolicy(retentionOwnerId, retentionMaxBackups, retentionMaxAgeDays, retentionMaxTotalSizeGib);
+    }
+
     public RemotePath remotePath(String fileName) {
         try {
             RemotePath path = RemotePath.of(fileName);
@@ -89,6 +106,9 @@ public record SmbAddonSettings(
             throw new IllegalStateException("The FTB backup filename must be a single valid remote path", e);
         }
     }
+
+    /** Configured share-relative directory used as the remote archive namespace. */
+    public RemotePath directoryPath() { return RemotePath.of(directory); }
 
     private static String required(String value, String key) {
         if (value.isBlank()) throw new IllegalStateException("Configure " + key + " before using the SMB archival plugin");
