@@ -101,13 +101,13 @@ class SambaFtbArchivalPluginTest {
 
     private SmbArchivalPlugin plugin(String password, String directory) {
         SmbAddonSettings settings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE, directory,
-                "", USER, "INTEGRATION_TEST_PASSWORD", 5, 20, false, false, VerificationPolicy.SHA256);
+                "", USER, "INTEGRATION_TEST_PASSWORD", 5, 20, true, false, VerificationPolicy.SHA256);
         return new SmbArchivalPlugin(() -> settings, name -> password, SmbStorage::new);
     }
 
     private SmbStorage openStorage(String password, String directory) throws Exception {
         return new SmbStorage(new SmbConfiguration(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE,
-                RemotePath.of(directory), USER, password, "", Duration.ofSeconds(5), Duration.ofSeconds(20), false, false));
+                RemotePath.of(directory), USER, password, "", Duration.ofSeconds(5), Duration.ofSeconds(20), true, false));
     }
 
     private Path download(RemotePath path) throws Exception {
