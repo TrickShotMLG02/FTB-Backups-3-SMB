@@ -214,6 +214,93 @@ class SambaBackupIntegrationTest {
         }
     }
 
+    @Test void downloadsAndRestoresManagedSambaBackupThatSurvivedRetention() throws Exception {
+        RemotePath directory = RemotePath.of("download-survivor-" + UUID.randomUUID());
+        String marker = "restored-from-remote-survivor";
+        Path markerSource = Files.writeString(temp.resolve("download-marker.txt"), marker);
+        ArchiveManifest manifest = ArchiveManifest.of(List.of(ArchiveEntry.file(markerSource, "world/marker.txt")));
+        List<ManagedBackup> made = new ArrayList<>();
+        try (SmbStorage storage = storage()) {
+            storage.createDirectories(directory);
+            BackupService backups = new BackupService(storage);
+            backups.create(manifest, directory.resolve("unmanaged-before-retention.zip"), BackupOptions.defaults(), null);
+            BackupOwnershipStore records = new BackupOwnershipStore(storage, directory, "download-test");
+            for (int i = 1; i <= 3; i++) {
+                RemotePath archive = RemotePath.of("survivor-" + i + ".zip");
+                BackupResult published = backups.create(manifest, directory.resolve(archive.toString()), BackupOptions.defaults(), null);
+                ManagedBackup record = new ManagedBackup("download-test", archive,
+                        java.time.Instant.parse("2026-05-0" + i + "T00:00:00Z"),
+                        published.archiveResult().archiveBytes(), published.sha256());
+                records.publish(record);
+                made.add(record);
+            }
+            RetentionResult retention = new RetentionService(storage).execute(directory,
+                    new RetentionPolicy("download-test", 2, 0, 0), made.get(2), java.time.Instant.parse("2026-05-04T00:00:00Z"));
+            assertEquals(List.of(made.get(0)), retention.deleted());
+            assertFalse(storage.exists(directory.resolve(made.get(0).archive().toString())));
+            assertTrue(records.read(made.get(0).archive()).isEmpty());
+            assertTrue(storage.exists(directory.resolve("unmanaged-before-retention.zip")));
+        }
+
+        try (SmbStorage reopened = storage()) {
+            BackupOwnershipStore records = new BackupOwnershipStore(reopened, directory, "download-test");
+            RemoteBackupInventoryResult inventory = new RemoteBackupInventory(reopened).scan(directory);
+            assertTrue(inventory.complete(), inventory.diagnostics().toString());
+            RemoteBackupEntry selected = inventory.entries().stream()
+                    .filter(entry -> entry.path().equals(directory.resolve(made.get(2).archive().toString())))
+                    .findFirst().orElseThrow();
+            assertEquals(RemoteBackupEntry.Status.MANAGED_SIZE_MATCH, selected.status());
+            assertEquals(RemoteBackupEntry.Status.UNMANAGED, inventory.entries().stream()
+                    .filter(entry -> entry.path().equals(directory.resolve("unmanaged-before-retention.zip")))
+                    .findFirst().orElseThrow().status());
+            Map<String, String> remoteFilesBefore = remoteListing(reopened, directory);
+            List<ManagedBackup> ownerRecordsBefore = records.list();
+            Map<String, String> remoteHashesBefore = new HashMap<>();
+            BackupService backups = new BackupService(reopened);
+            for (FileMetadata entry : reopened.list(directory))
+                if (!entry.directory() && entry.path().toString().toLowerCase(Locale.ROOT).endsWith(".zip"))
+                    remoteHashesBefore.put(entry.path().toString(), backups.sha256(entry.path()));
+
+            Path localDirectory = Files.createDirectory(temp.resolve("downloaded-survivor"));
+            RemoteBackupDownloadResult downloaded = new RemoteBackupDownloader(reopened).download(directory, selected, localDirectory);
+            assertEquals(RemoteBackupDownloadResult.Status.DOWNLOADED, downloaded.status(), downloaded.detail().orElse(""));
+            assertEquals(made.get(2).size(), Files.size(downloaded.localArchive().orElseThrow()));
+            assertEquals(made.get(2).sha256(), hashHex(Files.readAllBytes(downloaded.localArchive().orElseThrow())));
+            assertEquals(made.get(2).sha256(), downloaded.actualSha256().orElseThrow());
+
+            Path restored = Files.createDirectory(temp.resolve("restored-downloaded-survivor"));
+            com.trickshotmlg.ftbbackupssmb.archival.ZipArchives.extract(downloaded.localArchive().orElseThrow(), restored,
+                    false, com.trickshotmlg.ftbbackupssmb.archival.ExtractionLimits.defaults(), null);
+            assertEquals(marker, Files.readString(restored.resolve("world/marker.txt")));
+
+            assertEquals(remoteFilesBefore, remoteListing(reopened, directory));
+            assertEquals(ownerRecordsBefore, records.list());
+            for (Map.Entry<String, String> before : remoteHashesBefore.entrySet())
+                assertEquals(before.getValue(), backups.sha256(RemotePath.of(before.getKey())));
+
+            RemotePath replacePath = directory.resolve(made.get(1).archive().toString());
+            byte[] replacement = new byte[Math.toIntExact(made.get(1).size())];
+            Arrays.fill(replacement, (byte) 0x43);
+            try (var output = reopened.openOutput(replacePath, true)) { output.write(replacement); }
+            RemoteBackupEntry sameSizeSelection = new RemoteBackupInventory(reopened).scan(directory).entries().stream()
+                    .filter(entry -> entry.path().equals(replacePath)).findFirst().orElseThrow();
+            assertEquals(RemoteBackupEntry.Status.MANAGED_SIZE_MATCH, sameSizeSelection.status());
+            Map<String, String> beforeFailure = remoteListing(reopened, directory);
+            List<ManagedBackup> recordsBeforeFailure = records.list();
+            Path failedDestination = Files.createDirectory(temp.resolve("failed-download"));
+            RemoteBackupDownloadResult failed = new RemoteBackupDownloader(reopened).download(directory, sameSizeSelection, failedDestination);
+            assertEquals(RemoteBackupDownloadResult.Status.DIGEST_MISMATCH, failed.status());
+            assertTrue(localFiles(failedDestination).isEmpty());
+            assertEquals(beforeFailure, remoteListing(reopened, directory));
+            assertEquals(recordsBeforeFailure, records.list());
+
+            RemoteBackupDownloadResult unmanaged = new RemoteBackupDownloader(reopened).download(directory,
+                    inventory.entries().stream().filter(entry -> entry.path().equals(directory.resolve("unmanaged-before-retention.zip"))).findFirst().orElseThrow(),
+                    Files.createDirectory(temp.resolve("unmanaged-download")));
+            assertEquals(RemoteBackupDownloadResult.Status.UNMANAGED_ARCHIVE, unmanaged.status());
+        }
+    }
+
     private static Map<String, String> remoteListing(Storage storage, RemotePath directory) throws Exception {
         Map<String, String> listing = new TreeMap<>();
         for (FileMetadata entry : storage.list(directory))
@@ -229,4 +316,6 @@ class SambaBackupIntegrationTest {
         }
     }
     private static byte[] hash(byte[] bytes)throws Exception{return MessageDigest.getInstance("SHA-256").digest(bytes);}
+    private static String hashHex(byte[] bytes)throws Exception{return java.util.HexFormat.of().formatHex(hash(bytes));}
+    private static List<String> localFiles(Path directory)throws Exception {try(var files=Files.list(directory)){return files.map(path->path.getFileName().toString()).sorted().toList();}}
 }
