@@ -68,27 +68,31 @@ public final class BackupOwnershipStore {
             if (filename.endsWith(".part") || filename.startsWith(".")) continue;
             if (!filename.endsWith(".record") || entry.directory()) throw new IOException("Unexpected entry in ownership metadata directory");
             if (entry.size() > MAX_RECORD_BYTES) throw new IOException("Oversized ownership record");
-            RemotePath archive = findArchiveForRecord(filename);
-            ManagedBackup record = read(archive).orElseThrow(() -> new IOException("Ownership record disappeared during inventory scan"));
+            RemotePath metadataPath = entry.path();
+            ManagedBackup record = readRecordFile(metadataPath);
+            if (!metadataPath.equals(recordPath(directory, record.archive()))) throw new IOException("Ownership record filename does not match archive identity");
             if (found.putIfAbsent(record.archive(), record) != null) throw new IOException("Conflicting ownership records for archive");
         }
         return found.values().stream().sorted(Comparator.comparing(ManagedBackup::completedAt).thenComparing(b -> b.archive().toString())).toList();
+    }
+
+    /** Confirmed stale records remain visible so an executor can verify absence and remove only that record. */
+    private ManagedBackup readRecordFile(RemotePath path) throws IOException {
+        Optional<FileMetadata> metadata = storage.metadata(path);
+        if (metadata.isEmpty() || metadata.get().directory() || metadata.get().size() > MAX_RECORD_BYTES) throw new IOException("Invalid ownership record metadata");
+        try (InputStream input = storage.openInput(path)) {
+            byte[] bytes = input.readNBytes(MAX_RECORD_BYTES + 1);
+            if (bytes.length > MAX_RECORD_BYTES || input.read() != -1) throw new IOException("Ownership record exceeds size limit");
+            ManagedBackup record = decode(bytes);
+            validateOwner(record);
+            return record;
+        }
     }
 
     /** Removes only the selected ownership record; the referenced archive is never touched. */
     public void remove(RemotePath archive) throws IOException {
         Optional<ManagedBackup> existing = read(archive);
         if (existing.isPresent()) storage.delete(recordPath(ownerDirectory(), archive));
-    }
-
-    private RemotePath findArchiveForRecord(String filename) throws IOException {
-        for (FileMetadata candidate : storage.list(archiveDirectory)) {
-            if (!candidate.directory() && candidate.path().segments().size() == archiveDirectory.segments().size() + 1) {
-                RemotePath archive = RemotePath.of(candidate.path().segments().get(candidate.path().segments().size() - 1));
-                if (recordPath(ownerDirectory(), archive).segments().get(recordPath(ownerDirectory(), archive).segments().size() - 1).equals(filename)) return archive;
-            }
-        }
-        throw new IOException("Ownership record filename does not identify a direct-child archive");
     }
 
     private RemotePath ownerDirectory() { return archiveDirectory.resolve(".ftbbackupssmb").resolve(owner); }
