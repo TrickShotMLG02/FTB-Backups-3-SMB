@@ -10,6 +10,8 @@ import org.testcontainers.utility.DockerImageName;
 import java.nio.file.*;
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 
 /** Exercises the production shared FTB workflow and retention against an isolated Samba share. */
@@ -61,5 +63,111 @@ class SambaWorkflowRetentionTest {
             assertTrue(storage.exists(RemotePath.of("delete-backup.zip")));
             assertEquals(1,new BackupOwnershipStore(storage,RemotePath.of(""),"delete-test").list().size());
         }
+    }
+
+    @Test void asynchronousAdministratorOperationsVerifyAndRestoreARealRetentionSurvivor() throws Exception {
+        String remoteDirectory = "async-admin-" + UUID.randomUUID();
+        var settings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE, remoteDirectory, "", USER, "", PASSWORD,
+                5, 20, false, false, VerificationPolicy.SHA256, false, true, "async-admin", 2, 0, 0);
+        SmbArchivalWorkflow workflow = new SmbArchivalWorkflow(() -> settings, ignored -> null, SmbStorage::new);
+        Path local = Files.createDirectories(temp.resolve("async-admin-local"));
+        Path markerOne = Files.writeString(temp.resolve("async-admin-one.txt"), "surviving backup two");
+        Path markerTwo = Files.writeString(temp.resolve("async-admin-two.txt"), "surviving backup three");
+        Path markerThree = Files.writeString(temp.resolve("async-admin-three.txt"), "current backup three");
+        Path first = local.resolve("admin-one.zip"), second = local.resolve("admin-two.zip"), third = local.resolve("admin-three.zip");
+        workflow.createArchive(first, Map.of(markerOne, "world/marker.txt"), 6, null, null);
+        workflow.createArchive(second, Map.of(markerTwo, "world/marker.txt"), 6, null, null);
+        workflow.createArchive(third, Map.of(markerThree, "world/marker.txt"), 6, null, null);
+        try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null))) {
+            storage.upload(first, RemotePath.of("unmanaged.zip"));
+            assertFalse(storage.exists(RemotePath.of("admin-one.zip")));
+            assertTrue(storage.exists(RemotePath.of("admin-two.zip")));
+            assertTrue(storage.exists(RemotePath.of("admin-three.zip")));
+        }
+
+        Path downloads = Files.createDirectory(temp.resolve("async-admin-downloads"));
+        AtomicReference<SmbAddonSettings> current = new AtomicReference<>(settings);
+        RemoteBackupAdministration administration = new RemoteBackupAdministration(current::get, ignored -> null,
+                SmbStorage::new, downloads);
+        Map<String, String> before;
+        List<ManagedBackup> recordsBefore;
+        try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null))) {
+            before = archiveDigests(storage);
+            recordsBefore = new BackupOwnershipStore(storage, RemotePath.of(""), "async-admin").list();
+            assertEquals(2, recordsBefore.size());
+        }
+
+        try (RemoteBackupOperationManager manager = new RemoteBackupOperationManager(administration)) {
+            var inventoryCompletion = await(manager.submit(RemoteBackupAdministration.inventory()));
+            assertEquals(RemoteBackupOperationManager.CompletionStatus.COMPLETED, inventoryCompletion.status());
+            var inventory = inventoryCompletion.result().orElseThrow().value().orElseThrow();
+            assertTrue(inventory.complete(), inventory.diagnostics().toString());
+            assertEquals(3, inventory.entries().size());
+            assertTrue(inventory.entries().stream().anyMatch(entry -> entry.path().equals(RemotePath.of("admin-three.zip"))
+                    && entry.status() == RemoteBackupEntry.Status.MANAGED_SIZE_MATCH));
+            assertTrue(inventory.entries().stream().anyMatch(entry -> entry.path().equals(RemotePath.of("unmanaged.zip"))
+                    && entry.status() == RemoteBackupEntry.Status.UNMANAGED));
+
+            var inspected = await(manager.submit(RemoteBackupAdministration.inspect("admin-three.zip")));
+            assertEquals(RemoteBackupEntry.Status.MANAGED_SIZE_MATCH,
+                    inspected.result().orElseThrow().value().orElseThrow().entry().orElseThrow().status());
+            var verified = await(manager.submit(RemoteBackupAdministration.verify("admin-three.zip")));
+            var verification = verified.result().orElseThrow().value().orElseThrow();
+            assertEquals(RemoteBackupVerificationResult.Status.VERIFIED, verification.status());
+            assertEquals(recordsBefore.stream().filter(record -> record.archive().equals(RemotePath.of("admin-three.zip")))
+                    .findFirst().orElseThrow().sha256(), verification.actualSha256().orElseThrow());
+
+            var downloaded = await(manager.submit(RemoteBackupAdministration.download("admin-three.zip")));
+            RemoteBackupDownloadResult download = downloaded.result().orElseThrow().value().orElseThrow();
+            assertEquals(RemoteBackupDownloadResult.Status.DOWNLOADED, download.status());
+            assertEquals(download.expectedSha256(), download.actualSha256());
+            assertEquals(download.expectedSizeBytes().getAsLong(), Files.size(download.localArchive().orElseThrow()));
+            Path restored = Files.createDirectory(temp.resolve("async-admin-restored"));
+            com.trickshotmlg.ftbbackupssmb.archival.ZipArchives.extract(download.localArchive().orElseThrow(), restored,
+                    false, com.trickshotmlg.ftbbackupssmb.archival.ExtractionLimits.defaults(), null);
+            assertEquals("current backup three", Files.readString(restored.resolve("world/marker.txt")));
+
+            Files.writeString(downloads.resolve("admin-three.zip"), "keep existing local archive");
+            var collision = await(manager.submit(RemoteBackupAdministration.download("admin-three.zip")));
+            assertEquals(RemoteBackupDownloadResult.Status.DESTINATION_EXISTS,
+                    collision.result().orElseThrow().value().orElseThrow().status());
+            assertEquals("keep existing local archive", Files.readString(downloads.resolve("admin-three.zip")));
+
+            var unmanaged = await(manager.submit(RemoteBackupAdministration.download("unmanaged.zip")));
+            assertEquals(RemoteBackupDownloadResult.Status.UNMANAGED_ARCHIVE,
+                    unmanaged.result().orElseThrow().value().orElseThrow().status());
+
+            current.set(new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE, remoteDirectory, "", USER, "", "incorrect-test-password",
+                    5, 20, false, false, VerificationPolicy.SHA256, false));
+            var authFailure = await(manager.submit(RemoteBackupAdministration.inventory()));
+            assertEquals(RemoteBackupOperationManager.CompletionStatus.FAILED, authFailure.status());
+            assertEquals(RemoteBackupOperationResult.FailureKind.AUTHENTICATION_FAILED,
+                    authFailure.result().orElseThrow().failure().orElseThrow().kind());
+            current.set(settings);
+            var recovered = await(manager.submit(RemoteBackupAdministration.inventory()));
+            assertEquals(RemoteBackupOperationManager.CompletionStatus.COMPLETED, recovered.status());
+            assertTrue(manager.shutdown(Duration.ofSeconds(5)).terminated());
+        }
+
+        try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null))) {
+            assertEquals(before, archiveDigests(storage), "administrator operations must not mutate remote archives");
+            assertEquals(recordsBefore, new BackupOwnershipStore(storage, RemotePath.of(""), "async-admin").list(),
+                    "administrator operations must not mutate ownership metadata");
+        }
+    }
+
+    private static <T> RemoteBackupOperationManager.OperationCompletion<T> await(
+            RemoteBackupOperationManager.Submission<T> submission) throws Exception {
+        assertEquals(RemoteBackupOperationManager.SubmissionStatus.ACCEPTED, submission.status());
+        return submission.completion().orElseThrow().toCompletableFuture().get(30, TimeUnit.SECONDS);
+    }
+
+    private static Map<String, String> archiveDigests(Storage storage) throws Exception {
+        Map<String, String> digests = new TreeMap<>();
+        BackupService backups = new BackupService(storage);
+        for (FileMetadata entry : storage.list(RemotePath.of("")))
+            if (!entry.directory() && entry.path().toString().toLowerCase(Locale.ROOT).endsWith(".zip"))
+                digests.put(entry.path().toString(), backups.sha256(entry.path()));
+        return digests;
     }
 }
