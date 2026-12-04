@@ -23,19 +23,19 @@ public final class SmbModConfig {
     private static final ModConfigSpec.BooleanValue DELETE_LOCAL_AFTER_UPLOAD;
     private static final ModConfigSpec.BooleanValue RETENTION_ENABLED;
     private static final ModConfigSpec.ConfigValue<String> RETENTION_OWNER;
-    private static final ModConfigSpec.IntValue RETENTION_COUNT;
-    private static final ModConfigSpec.IntValue RETENTION_AGE;
+    private static final ModConfigSpec.ConfigValue<Integer> RETENTION_COUNT;
+    private static final ModConfigSpec.ConfigValue<Integer> RETENTION_AGE;
     private static final ModConfigSpec.LongValue RETENTION_SIZE;
 
     static {
         ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
         builder.push("smb");
         HOST = builder.comment("SMB hostname or IP address. Required when the SMB plugin is selected.").define("host", "");
-        PORT = builder.defineInRange("port", 445, 1, 65535);
+        PORT = builder.comment("SMB server port.").defineInRange("port", 445, 1, 65535);
         SHARE = builder.comment("Name of the SMB share.").define("share", "");
         DIRECTORY = builder.comment("Optional directory within the share; empty means the share root.").define("directory", "");
-        DOMAIN = builder.comment("Optional authentication domain.").define("domain", "");
-        USERNAME = builder.define("username", "");
+        DOMAIN = builder.comment("Optional SMB authentication domain.").define("domain", "");
+        USERNAME = builder.comment("SMB authentication username.").define("username", "");
         PASSWORD_ENV = builder.comment("Environment variable containing the SMB password; its value is never written to this file.")
                 .define("password_env", "FTB_SMB_PASSWORD");
         PASSWORD = builder.comment("SMB password stored in plaintext in this server-local configuration file. Prefer password_env where possible.")
@@ -43,10 +43,12 @@ public final class SmbModConfig {
         builder.pop();
 
         builder.push("connection");
-        CONNECT_TIMEOUT = builder.defineInRange("connect_timeout_seconds", 10, 1, 3600);
-        SOCKET_TIMEOUT = builder.defineInRange("socket_timeout_seconds", 60, 1, 3600);
-        REQUIRE_SIGNING = builder.define("require_signing", true);
-        REQUIRE_ENCRYPTION = builder.define("require_encryption", false);
+        CONNECT_TIMEOUT = builder.comment("Maximum time in seconds to establish an SMB connection.")
+                .defineInRange("connect_timeout_seconds", 10, 1, 3600);
+        SOCKET_TIMEOUT = builder.comment("Maximum time in seconds for SMB socket operations.")
+                .defineInRange("socket_timeout_seconds", 60, 1, 3600);
+        REQUIRE_SIGNING = builder.comment("Require SMB message signing.").define("require_signing", true);
+        REQUIRE_ENCRYPTION = builder.comment("Require SMB transport encryption.").define("require_encryption", false);
         builder.pop();
 
         builder.push("backup");
@@ -57,11 +59,16 @@ public final class SmbModConfig {
                 .define("delete_local_after_upload", false);
         builder.pop();
         builder.push("retention");
-        RETENTION_ENABLED = builder.define("enabled", false);
-        RETENTION_OWNER = builder.comment("Stable lowercase ASCII owner ID for this server's remote backup collection.").define("owner_id", "");
-        RETENTION_COUNT = builder.defineInRange("max_backups", 20, 0, Integer.MAX_VALUE);
-        RETENTION_AGE = builder.defineInRange("max_age_days", 0, 0, Integer.MAX_VALUE);
-        RETENTION_SIZE = builder.defineInRange("max_total_size_gib", 0L, 0L, Long.MAX_VALUE);
+        RETENTION_ENABLED = builder.comment("Enable independent remote retention after successful, verified backups.")
+                .define("enabled", false);
+        RETENTION_OWNER = builder.comment("Stable lowercase ASCII owner ID; required when retention is enabled.")
+                .define("owner_id", "");
+        RETENTION_COUNT = builder.comment("Maximum managed remote backups; must be 0 or greater, and zero disables this limit.")
+                .define("max_backups", 20, value -> value instanceof Integer number && number >= 0);
+        RETENTION_AGE = builder.comment("Maximum managed backup age in 24-hour days; must be 0 or greater, and zero disables this limit.")
+                .define("max_age_days", 0, value -> value instanceof Integer number && number >= 0);
+        RETENTION_SIZE = builder.comment("Maximum combined managed archive size in GiB; zero disables this limit.")
+                .defineInRange("max_total_size_gib", 0L, 0L, Long.MAX_VALUE);
         builder.pop();
         SPEC = builder.build();
     }

@@ -26,7 +26,20 @@ class SmbModConfigTest {
         assertEquals(0L, defaultValue("retention.max_total_size_gib"));
     }
 
+    @Test void zeroDisablesIntegerRetentionLimitsAndNegativeValuesAreRejected() {
+        assertTrue(configValue("retention.max_backups").getSpec().test(0));
+        assertFalse(configValue("retention.max_backups").getSpec().test(-1));
+        assertTrue(configValue("retention.max_age_days").getSpec().test(0));
+        assertFalse(configValue("retention.max_age_days").getSpec().test(-1));
+        assertTrue(configValue("retention.max_backups").getSpec().getComment().contains("zero disables"));
+        assertFalse(configValue("retention.max_backups").getSpec().getComment().contains("Range: > 0"));
+    }
+
     private static Object defaultValue(String path) {
         return ((ModConfigSpec.ConfigValue<?>) SmbModConfig.SPEC.getValues().get(path)).getDefault();
+    }
+
+    private static ModConfigSpec.ConfigValue<?> configValue(String path) {
+        return (ModConfigSpec.ConfigValue<?>) SmbModConfig.SPEC.getValues().get(path);
     }
 }
