@@ -1,5 +1,5 @@
 [versions]
-neoforge-moddev = "2.0.78"
+neoforge-moddev = "2.0.148"
 junit = "5.11.4"
 smbj = "0.15.0"
 bouncycastle = "1.85.2"
