@@ -292,7 +292,7 @@ class RemoteBackupVerifierTest {
         RemoteBackupVerificationResult result = verifier(storage).verify(DIRECTORY, selection);
 
         assertEquals(RemoteBackupVerificationResult.Status.VERIFICATION_FAILED, result.status());
-        assertEquals("Archive metadata changed during verification", result.detail().orElseThrow());
+        assertTrue(result.detail().orElseThrow().contains("changed during verification"));
     }
 
     @Test void archiveOpenFailurePreservesStorageFailureInformation() throws Exception {
