@@ -47,7 +47,7 @@ class SambaFtbArchivalPluginTest {
         Path remote = download(RemotePath.of("worlds/server/daily.zip"));
         assertArrayEquals(sha256(Files.readAllBytes(context.archivePath())), sha256(Files.readAllBytes(remote)));
         List<String> restoredProgress = new ArrayList<>();
-        plugin.restoreArchive(new RestoreContext(context.archivePath(), temp.resolve("restored"), restoredProgress));
+        plugin.restoreArchive(new RestoreContext(remote, temp.resolve("restored"), restoredProgress));
         assertEquals(List.of("world/level.dat", "world/region/r.0.0.mca", "config/server.properties"), context.processed);
         assertEquals(context.processed, restoredProgress);
         assertEquals("level data", Files.readString(temp.resolve("restored/world/level.dat")));
