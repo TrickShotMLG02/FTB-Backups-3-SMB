@@ -8,6 +8,7 @@ import com.trickshotmlg.ftbbackupssmb.archival.ZipArchives;
 import com.trickshotmlg.ftbbackupssmb.backup.BackupService;
 import com.trickshotmlg.ftbbackupssmb.backup.BackupNamespaceLock;
 import com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore;
+import com.trickshotmlg.ftbbackupssmb.backup.CurrentBackupIntegrityException;
 import com.trickshotmlg.ftbbackupssmb.backup.ManagedBackup;
 import com.trickshotmlg.ftbbackupssmb.backup.RetentionService;
 import com.trickshotmlg.ftbbackupssmb.backup.RetentionResult;
@@ -106,11 +107,7 @@ public final class SmbArchivalWorkflow {
                 }
                 if (operationSettings.deleteLocalAfterUpload() && localIdentity != null) localIdentity = localIdentity.withRemoteDigest(published.sha256());
                 sendLogSafely(log, "Published verified SMB backup " + remote);
-                if (operationSettings.deleteLocalAfterUpload()) {
-                    String cleanupIssue = deleteOwnedArchive(destination, localIdentity);
-                    if (cleanupIssue != null) sendLogSafely(log, "Remote backup succeeded, but local archive cleanup did not: " + cleanupIssue);
-                    else sendLogSafely(log, "Removed local archive after SHA-256 verified SMB publication: " + destination.getFileName());
-                }
+                boolean currentArchiveUnverified = false;
                 RetentionPolicy policy = null;
                 try { policy = operationSettings.retentionPolicy(); }
                 catch (RuntimeException invalid) { sendLogSafely(log, "Remote retention configuration is invalid; retention was not run: " + invalid.getMessage()); }
@@ -124,7 +121,17 @@ public final class SmbArchivalWorkflow {
                         sendLogSafely(log, "Remote retention completed: deleted " + retained.deleted().size() + " backup(s), reclaimed " + retained.reclaimedBytes() + " bytes"
                                 + (retained.limitsSatisfied() ? "" : "; limits remain unmet while protected backups are retained"));
                     } catch (Exception retentionFailure) {
+                        currentArchiveUnverified = retentionFailure instanceof CurrentBackupIntegrityException;
                         sendLogSafely(log, "Remote backup succeeded, but retention did not complete: " + retentionFailure.getClass().getSimpleName());
+                    }
+                }
+                if (operationSettings.deleteLocalAfterUpload()) {
+                    if (currentArchiveUnverified) {
+                        sendLogSafely(log, "Kept local archive because the newly published remote archive could not be verified: " + destination.getFileName());
+                    } else {
+                        String cleanupIssue = deleteOwnedArchive(destination, localIdentity);
+                        if (cleanupIssue != null) sendLogSafely(log, "Remote backup succeeded, but local archive cleanup did not: " + cleanupIssue);
+                        else sendLogSafely(log, "Removed local archive after SHA-256 verified SMB publication: " + destination.getFileName());
                     }
                 }
             }

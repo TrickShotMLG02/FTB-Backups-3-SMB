@@ -25,10 +25,17 @@ public final class RetentionService {
                 throw new IOException("Current backup has conflicting ownership claims");
 
             RemotePath currentPath = archiveDirectory.resolve(current.archive().toString());
-            FileMetadata currentMetadata = storage.metadata(currentPath).orElseThrow(() -> new IOException("Current backup is missing; retention was not run"));
-            if (currentMetadata.directory() || currentMetadata.size() != current.size()
-                    || !new BackupService(storage).sha256(currentPath).equals(current.sha256()))
-                throw new IOException("Current backup integrity check failed; retention was not run");
+            try {
+                FileMetadata currentMetadata = storage.metadata(currentPath).orElseThrow(
+                        () -> new CurrentBackupIntegrityException("Current backup is missing; retention was not run"));
+                if (currentMetadata.directory() || currentMetadata.size() != current.size()
+                        || !new BackupService(storage).sha256(currentPath).equals(current.sha256()))
+                    throw new CurrentBackupIntegrityException("Current backup integrity check failed; retention was not run");
+            } catch (CurrentBackupIntegrityException failure) {
+                throw failure;
+            } catch (IOException failure) {
+                throw new CurrentBackupIntegrityException("Current backup could not be verified; retention was not run", failure);
+            }
 
             List<ManagedBackup> missing = new ArrayList<>();
             List<ManagedBackup> present = new ArrayList<>();

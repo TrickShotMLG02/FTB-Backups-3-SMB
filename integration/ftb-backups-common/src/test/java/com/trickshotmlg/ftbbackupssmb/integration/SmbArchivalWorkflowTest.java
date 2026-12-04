@@ -132,6 +132,37 @@ class SmbArchivalWorkflowTest {
     }
 
     @Test
+    void preservesLocalArchiveWhenRetentionCannotVerifyTheCurrentRemoteCopy() throws Exception {
+        Path source = Files.writeString(temp.resolve("source-current-check.txt"), "current archive integrity");
+        Path archive = temp.resolve("backups/current-check.zip");
+        LocalStorage storage = new LocalStorage(temp.resolve("remote-current-check"));
+        boolean[] replaced = {false};
+        storage.afterMove = () -> {
+            try {
+                if (replaced[0]) return;
+                replaced[0] = true;
+                Path remoteArchive = storage.file("current-check.zip");
+                byte[] contents = Files.readAllBytes(remoteArchive);
+                contents[contents.length / 2] ^= 1;
+                Files.write(remoteArchive, contents);
+            } catch (IOException failure) {
+                throw new RuntimeException(failure);
+            }
+        };
+        List<String> logs = new ArrayList<>();
+        SmbArchivalWorkflow workflow = workflow(() -> new SmbAddonSettings("server", 445, "share", "backups", "", "backup", "TEST_PASSWORD", "",
+                5, 15, false, false, VerificationPolicy.SHA256, true, true, "workflow-test", 2, 0, 0),
+                key -> "password", config -> storage);
+
+        long result = workflow.createArchive(archive, new MapBuilder().add(source, "source.txt").values(), 5, null, logs::add);
+
+        assertTrue(result > 0);
+        assertTrue(Files.isRegularFile(archive), "local copy must remain when current remote integrity is uncertain");
+        assertTrue(storage.exists(RemotePath.of("current-check.zip")));
+        assertTrue(logs.stream().anyMatch(message -> message.contains("newly published remote archive could not be verified")));
+    }
+
+    @Test
     void failedPublicationRetainsLocalArchiveWhenDeletionIsEnabled() throws Exception {
         Path source = Files.writeString(temp.resolve("source-fail-delete.txt"), "retain");
         Path archive = temp.resolve("backups/failed-delete.zip");
