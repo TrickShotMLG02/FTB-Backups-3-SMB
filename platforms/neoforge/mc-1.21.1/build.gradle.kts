@@ -43,15 +43,6 @@ dependencies {
     implementation(project(":common:storage-smb")) {
         exclude(group = "org.slf4j", module = "slf4j-api")
     }
-    jarJar(project(":common:storage-api"))
-    jarJar(project(":common:archival"))
-    jarJar(project(":common:backup"))
-    jarJar(project(":integration:ftb-backups-common")) {
-        exclude(group = "org.slf4j", module = "slf4j-api")
-    }
-    jarJar(project(":common:storage-smb")) {
-        exclude(group = "org.slf4j", module = "slf4j-api")
-    }
     jarJar("com.hierynomus:smbj:0.15.0") {
         exclude(group = "org.slf4j", module = "slf4j-api")
     }
@@ -72,6 +63,19 @@ dependencies {
     add("integrationTestImplementation", libs.junit.jupiter)
     add("integrationTestRuntimeOnly", libs.junit.launcher)
     add("integrationTestImplementation", libs.testcontainers)
+}
+
+val embeddedProjectOutputs = listOf(
+    ":common:storage-api",
+    ":common:archival",
+    ":common:backup",
+    ":common:storage-smb",
+    ":integration:ftb-backups-common",
+).map { projectPath ->
+    project(projectPath).extensions.getByType<SourceSetContainer>().named("main").map { it.output }
+}
+tasks.jar {
+    embeddedProjectOutputs.forEach { output -> from(output) }
 }
 
 tasks.test { useJUnitPlatform() }
