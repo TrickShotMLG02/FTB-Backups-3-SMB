@@ -164,11 +164,49 @@ class SambaBackupIntegrationTest {
             for (Map.Entry<String, String> before : hashesBefore.entrySet())
                 assertEquals(before.getValue(), backups.sha256(directory.resolve(before.getKey())), before.getKey());
 
+            RemoteBackupEntry surviving = inventory.entries().get(0);
+            RemoteBackupVerificationResult verified = new RemoteBackupVerifier(reopened).verify(directory, surviving);
+            assertEquals(RemoteBackupVerificationResult.Status.VERIFIED, verified.status(), verified.detail().orElse(""));
+            assertEquals(managed.get(2).size(), verified.actualStreamedSizeBytes().getAsLong());
+            assertEquals(managed.get(2).sha256(), verified.actualSha256().orElseThrow());
+            assertEquals(recordsBefore, records.list());
+            assertEquals(filesBefore, remoteListing(reopened, directory));
+
+            RemoteBackupEntry unmanaged = inventory.entries().get(2);
+            assertEquals(RemoteBackupVerificationResult.Status.UNMANAGED_ARCHIVE,
+                    new RemoteBackupVerifier(reopened).verify(directory, unmanaged).status());
+
+            ManagedBackup staleRecord = new ManagedBackup("inventory", RemotePath.of("inventory-missing.zip"),
+                    java.time.Instant.parse("2026-04-05T00:00:00Z"), 4, "ab".repeat(32));
+            records.publish(staleRecord);
+            RemoteBackupInventoryResult withMissing = new RemoteBackupInventory(reopened).scan(directory);
+            RemoteBackupEntry missing = withMissing.entries().stream()
+                    .filter(entry -> entry.path().equals(directory.resolve("inventory-missing.zip"))).findFirst().orElseThrow();
+            assertEquals(RemoteBackupVerificationResult.Status.ARCHIVE_MISSING,
+                    new RemoteBackupVerifier(reopened).verify(directory, missing).status());
+            assertEquals(staleRecord, records.read(staleRecord.archive()).orElseThrow());
+
             RemotePath mismatch = managed.get(1).archive();
             try (var output = reopened.openOutput(directory.resolve(mismatch.toString()), true)) { output.write(new byte[]{1, 2, 3}); }
             var inconsistent = new RemoteBackupInventory(reopened).scan(directory);
             assertEquals(RemoteBackupEntry.Status.MANAGED_SIZE_MISMATCH,
                     inconsistent.entries().stream().filter(entry -> entry.path().equals(directory.resolve(mismatch.toString()))).findFirst().orElseThrow().status());
+
+            RemotePath sameSize = directory.resolve(managed.get(2).archive().toString());
+            byte[] replacement = new byte[Math.toIntExact(managed.get(2).size())];
+            Arrays.fill(replacement, (byte) 0x5a);
+            try (var output = reopened.openOutput(sameSize, true)) { output.write(replacement); }
+            RemoteBackupEntry sizeMatch = new RemoteBackupInventory(reopened).scan(directory).entries().stream()
+                    .filter(entry -> entry.path().equals(sameSize)).findFirst().orElseThrow();
+            assertEquals(RemoteBackupEntry.Status.MANAGED_SIZE_MATCH, sizeMatch.status());
+            Map<String, String> beforeVerification = remoteListing(reopened, directory);
+            List<ManagedBackup> ownershipBeforeVerification = records.list();
+            RemoteBackupVerificationResult mismatchResult = new RemoteBackupVerifier(reopened).verify(directory, sizeMatch);
+            assertEquals(RemoteBackupVerificationResult.Status.DIGEST_MISMATCH, mismatchResult.status());
+            assertEquals(managed.get(2).size(), mismatchResult.actualStreamedSizeBytes().getAsLong());
+            assertNotEquals(managed.get(2).sha256(), mismatchResult.actualSha256().orElseThrow());
+            assertEquals(beforeVerification, remoteListing(reopened, directory));
+            assertEquals(ownershipBeforeVerification, records.list());
         }
     }
 

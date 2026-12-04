@@ -127,9 +127,9 @@ public final class BackupService {
         FileMetadata metadata=storage.metadata(path).orElseThrow(()->new StorageException(StorageException.Kind.NOT_FOUND,"Temporary backup disappeared",null));
         if(metadata.directory())throw new IOException("Temporary backup is not a file");
         if(metadata.size()!=expected)throw new IOException("Remote backup size mismatch");
-        if(policy==VerificationPolicy.SHA256){notify(progress,new BackupProgress(BackupProgress.Stage.VERIFYING,null,0,expected));MessageDigest digest=digest();byte[] buffer=new byte[BUFFER];long read=0;
-            try(InputStream in=storage.openInput(path)){int n;while((n=in.read(buffer))!=-1){digest.update(buffer,0,n);read=Math.addExact(read,n);notify(progress,new BackupProgress(BackupProgress.Stage.VERIFYING,null,read,expected));}}
-            if(read!=expected||!hex(digest.digest()).equals(expectedHash))throw new IOException("Remote backup SHA-256 verification failed");
+        if(policy==VerificationPolicy.SHA256){notify(progress,new BackupProgress(BackupProgress.Stage.VERIFYING,null,0,expected));
+            RemoteFileDigest actual=RemoteFileDigest.calculate(storage,path,read->notify(progress,new BackupProgress(BackupProgress.Stage.VERIFYING,null,read,expected)));
+            if(actual.bytesRead()!=expected||!actual.sha256().equals(expectedHash))throw new IOException("Remote backup SHA-256 verification failed");
         }
     }
     private void cleanupTemporary(RemotePath temp,Exception primary)throws IOException {
@@ -144,12 +144,6 @@ public final class BackupService {
 
     /** Streams a remote file through SHA-256 without buffering it in memory. */
     public String sha256(RemotePath path) throws IOException {
-        MessageDigest digest = digest();
-        byte[] buffer = new byte[BUFFER];
-        try (InputStream input = storage.openInput(path)) {
-            int count;
-            while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count);
-        }
-        return hex(digest.digest());
+        return RemoteFileDigest.calculate(storage, path).sha256();
     }
 }
