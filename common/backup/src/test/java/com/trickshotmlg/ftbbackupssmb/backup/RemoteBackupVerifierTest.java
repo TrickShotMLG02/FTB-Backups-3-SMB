@@ -20,6 +20,12 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -307,22 +313,99 @@ class RemoteBackupVerifierTest {
         assertTrue(result.actualStreamedSizeBytes().isEmpty());
     }
 
+    @Test void verificationCoordinatesWithRetentionButDoesNotBlockAnotherNamespace() throws Exception {
+        byte[] oldBytes = "selected old archive".getBytes();
+        TrackingStorage storage = setup(temp.resolve("locked-namespace"), DIRECTORY, "old.zip", oldBytes);
+        RemoteBackupEntry selected = entry(storage, DIRECTORY, "old.zip");
+        byte[] currentBytes = "new current archive".getBytes();
+        ManagedBackup currentRecord = record("owner", "current.zip", currentBytes);
+        ManagedBackup current = new ManagedBackup(currentRecord.ownerId(), currentRecord.archive(),
+                CHECKED_AT.plusSeconds(1), currentRecord.size(), currentRecord.sha256());
+        storage.write(DIRECTORY.resolve("current.zip"), currentBytes);
+        new BackupOwnershipStore(storage, DIRECTORY, "owner").publish(current);
+
+        CountDownLatch archiveReadEntered = new CountDownLatch(1);
+        CountDownLatch releaseArchiveRead = new CountDownLatch(1);
+        storage.archiveReadEntered = archiveReadEntered;
+        storage.releaseArchiveRead = releaseArchiveRead;
+
+        RemotePath otherDirectory = RemotePath.of("independent-namespace");
+        for (int suffix = 0; BackupNamespaceLock.lockFor(DIRECTORY) == BackupNamespaceLock.lockFor(otherDirectory); suffix++)
+            otherDirectory = RemotePath.of("independent-namespace-" + suffix);
+        TrackingStorage otherStorage = setup(temp.resolve("independent-namespace"), otherDirectory, "other.zip", "other bytes".getBytes());
+        RemoteBackupEntry otherSelection = entry(otherStorage, otherDirectory, "other.zip");
+
+        ExecutorService executor = Executors.newFixedThreadPool(3);
+        try {
+            Future<RemoteBackupVerificationResult> verification = executor.submit(() -> verifier(storage).verify(DIRECTORY, selected));
+            assertTrue(archiveReadEntered.await(5, TimeUnit.SECONDS));
+
+            RemoteBackupVerificationResult otherResult = verifier(otherStorage).verify(otherDirectory, otherSelection);
+            assertEquals(RemoteBackupVerificationResult.Status.VERIFIED, otherResult.status(),
+                    "an unrelated namespace must proceed while this namespace is being read");
+
+            CountDownLatch retentionStarted = new CountDownLatch(1);
+            AtomicReference<Thread> retentionThread = new AtomicReference<>();
+            Future<RetentionResult> retention = executor.submit(() -> {
+                retentionThread.set(Thread.currentThread());
+                retentionStarted.countDown();
+                return new RetentionService(storage).execute(DIRECTORY, new RetentionPolicy("owner", 1, 0, 0), current,
+                        CHECKED_AT.plusSeconds(10));
+            });
+            assertTrue(retentionStarted.await(5, TimeUnit.SECONDS));
+            awaitBlocked(retentionThread);
+            assertTrue(storage.exists(DIRECTORY.resolve("old.zip")),
+                    "retention cannot delete the selected archive while verification holds the namespace");
+
+            releaseArchiveRead.countDown();
+            assertEquals(RemoteBackupVerificationResult.Status.VERIFIED,
+                    verification.get(5, TimeUnit.SECONDS).status());
+            assertEquals(List.of(RemotePath.of("old.zip")), retention.get(5, TimeUnit.SECONDS).deleted().stream()
+                    .map(ManagedBackup::archive).toList());
+            assertFalse(storage.exists(DIRECTORY.resolve("old.zip")));
+        } finally {
+            releaseArchiveRead.countDown();
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    private static void awaitBlocked(AtomicReference<Thread> threadReference) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        Thread thread;
+        do {
+            thread = threadReference.get();
+            if (thread != null && thread.getState() == Thread.State.BLOCKED) return;
+            Thread.onSpinWait();
+        } while (System.nanoTime() < deadline);
+        assertNotNull(thread, "retention task did not start");
+        assertEquals(Thread.State.BLOCKED, thread.getState(), "retention should wait on the shared namespace monitor");
+    }
+
     private RemoteBackupVerifier verifier(TrackingStorage storage) {
         return new RemoteBackupVerifier(storage, Clock.fixed(CHECKED_AT, ZoneOffset.UTC));
     }
 
     private TrackingStorage setup(String name, byte[] bytes) throws Exception {
-        TrackingStorage storage = new TrackingStorage(temp.resolve(UUID.randomUUID().toString()));
-        storage.createDirectories(DIRECTORY);
-        storage.write(DIRECTORY.resolve(name), bytes);
-        new BackupOwnershipStore(storage, DIRECTORY, "owner").publish(record("owner", name, bytes));
+        return setup(temp.resolve(UUID.randomUUID().toString()), DIRECTORY, name, bytes);
+    }
+
+    private TrackingStorage setup(Path root, RemotePath directory, String name, byte[] bytes) throws Exception {
+        TrackingStorage storage = new TrackingStorage(root, directory);
+        storage.createDirectories(directory);
+        storage.write(directory.resolve(name), bytes);
+        new BackupOwnershipStore(storage, directory, "owner").publish(record("owner", name, bytes));
         storage.reset();
         return storage;
     }
 
     private static RemoteBackupEntry entry(TrackingStorage storage, String name) {
-        return new RemoteBackupInventory(storage).scan(DIRECTORY).entries().stream()
-                .filter(item -> item.path().equals(DIRECTORY.resolve(name))).findFirst().orElseThrow();
+        return entry(storage, DIRECTORY, name);
+    }
+
+    private static RemoteBackupEntry entry(TrackingStorage storage, RemotePath directory, String name) {
+        return new RemoteBackupInventory(storage).scan(directory).entries().stream()
+                .filter(item -> item.path().equals(directory.resolve(name))).findFirst().orElseThrow();
     }
 
     private static RemoteBackupEntry unmanagedSelection(String name) {
@@ -336,6 +419,9 @@ class RemoteBackupVerifierTest {
     }
 
     private static final class TrackingStorage extends BackupServiceTest.TestStorage {
+        private final RemotePath directory;
+        CountDownLatch archiveReadEntered;
+        CountDownLatch releaseArchiveRead;
         int archiveReads;
         int mutations;
         int closeCount;
@@ -349,7 +435,8 @@ class RemoteBackupVerifierTest {
         byte[] archiveOverride;
         boolean hideArchivesFromListing;
 
-        TrackingStorage(Path path) throws IOException { super(path); }
+        TrackingStorage(Path path) throws IOException { this(path, DIRECTORY); }
+        TrackingStorage(Path path, RemotePath directory) throws IOException { super(path); this.directory = directory; }
         void reset() { archiveReads = 0; mutations = 0; }
         @Override public InputStream openInput(RemotePath path) throws StorageException {
             if (path.toString().endsWith(".zip")) {
@@ -365,12 +452,23 @@ class RemoteBackupVerifierTest {
                     };
                 }
                 if (archiveOverride != null) return new ByteArrayInputStream(archiveOverride);
+                if (archiveReadEntered != null && releaseArchiveRead != null) return new FilterInputStream(super.openInput(path)) {
+                    private boolean blocked;
+                    @Override public int read(byte[] bytes, int offset, int length) throws IOException {
+                        if (!blocked) {
+                            blocked = true;
+                            archiveReadEntered.countDown();
+                            awaitIgnoringInterrupts(releaseArchiveRead);
+                        }
+                        return super.read(bytes, offset, length);
+                    }
+                };
                 if (addConflictingClaimAfterArchiveRead) return new FilterInputStream(super.openInput(path)) {
                     @Override public void close() throws IOException {
                         super.close();
                         addConflictingClaimAfterArchiveRead = false;
                         try {
-                            new BackupOwnershipStore(TrackingStorage.this, DIRECTORY, "other")
+                            new BackupOwnershipStore(TrackingStorage.this, directory, "other")
                                     .publish(record("other", "backup.zip", "conflict".getBytes()));
                         } catch (Exception failure) {
                             throw new IOException(failure);
@@ -404,7 +502,7 @@ class RemoteBackupVerifierTest {
         }
         @Override public List<FileMetadata> list(RemotePath path) throws StorageException {
             List<FileMetadata> entries = super.list(path);
-            return hideArchivesFromListing && path.equals(DIRECTORY)
+            return hideArchivesFromListing && path.equals(directory)
                     ? entries.stream().filter(entry -> !entry.path().toString().endsWith(".zip")).toList()
                     : entries;
         }
@@ -413,5 +511,14 @@ class RemoteBackupVerifierTest {
         @Override public void delete(RemotePath path) throws StorageException { mutations++; super.delete(path); }
         @Override public void move(RemotePath from, RemotePath to, boolean overwrite) throws StorageException { mutations++; super.move(from, to, overwrite); }
         @Override public void close() { closeCount++; }
+    }
+
+    private static void awaitIgnoringInterrupts(CountDownLatch latch) {
+        boolean interrupted = false;
+        while (true) {
+            try { latch.await(); break; }
+            catch (InterruptedException ignored) { interrupted = true; }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
     }
 }

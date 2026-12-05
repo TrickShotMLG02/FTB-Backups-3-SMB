@@ -277,11 +277,16 @@ class RemoteBackupAdministrationTest {
 
         assertFalse(stopped.terminated());
         assertTrue(stopped.cancellationRequested());
+        assertTrue(manager.status().shuttingDown());
+        assertEquals(RemoteBackupOperationManager.SubmissionStatus.REJECTED_SHUTDOWN,
+                manager.submit(RemoteBackupAdministration.inventory()).status());
         releaseListing.countDown();
         var completion = accepted.completion().orElseThrow().toCompletableFuture().get(5, TimeUnit.SECONDS);
         assertTrue(completion.cancellationRequested());
         assertEquals(RemoteBackupOperationManager.CompletionStatus.COMPLETED, completion.status(),
                 "an interruption request is not reported as cancellation when the worker completed normally");
+        assertEquals(1, state.opens.get(), "shutdown must not leave a queued second operation to run");
+        assertEquals(1, state.closes.get(), "the worker closes its owned storage after it exits");
         assertTrue(manager.shutdown(java.time.Duration.ofSeconds(2)).terminated());
     }
 

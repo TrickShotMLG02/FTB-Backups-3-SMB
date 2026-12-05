@@ -13,7 +13,10 @@ final class AdministratorPermissions {
     }
 
     static boolean canReceiveCompletion(MinecraftServer server, ServerPlayer player) {
-        var currentOperator = server.getPlayerList().getOps().get(player.getGameProfile());
-        return currentOperator != null && currentOperator.getLevel() >= 3;
+        return isAdministrator(server.getProfilePermissions(player.getGameProfile()));
+    }
+
+    static boolean isAdministrator(int currentPermissionLevel) {
+        return currentPermissionLevel >= 3;
     }
 }
