@@ -14,6 +14,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import com.trickshotmlg.ftbbackupssmb.integration.RemoteBackupInspection;
 import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupVerificationResult;
+import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupDownloadResult;
 
 import java.util.List;
 import java.util.function.Function;
@@ -21,7 +22,7 @@ import java.util.function.Function;
 
 /** Registers the initial administrator command entry point for the Minecraft 1.21.1 target. */
 final class AdministratorCommands {
-    private static final String HELP = "FTBBackupsSMB administrator commands: help, list [page], info <backup>, verify <backup>, status";
+    private static final String HELP = "FTBBackupsSMB administrator commands: help, list [page], info <backup>, verify <backup>, download <backup>, status";
 
     private AdministratorCommands() { }
 
@@ -42,7 +43,10 @@ final class AdministratorCommands {
                                 .executes(context -> inspect(context.getSource(), StringArgumentType.getString(context, "backup")))))
                 .then(Commands.literal("verify")
                         .then(Commands.argument("backup", StringArgumentType.string())
-                                .executes(context -> verify(context.getSource(), StringArgumentType.getString(context, "backup"))))));
+                                .executes(context -> verify(context.getSource(), StringArgumentType.getString(context, "backup")))))
+                .then(Commands.literal("download")
+                        .then(Commands.argument("backup", StringArgumentType.string())
+                                .executes(context -> download(context.getSource(), StringArgumentType.getString(context, "backup"))))));
     }
 
     private static int showHelp(CommandSourceStack source) {
@@ -129,6 +133,11 @@ final class AdministratorCommands {
     private static int verify(CommandSourceStack source, String filename) {
         return submit(source, RemoteBackupAdministration.verify(filename), BackupOperationMessages::verification,
                 "Verification");
+    }
+
+    private static int download(CommandSourceStack source, String filename) {
+        return submit(source, RemoteBackupAdministration.download(filename), BackupOperationMessages::download,
+                "Download");
     }
 
     private static <T> int submit(CommandSourceStack source, RemoteBackupAdministration.Request<T> request,
