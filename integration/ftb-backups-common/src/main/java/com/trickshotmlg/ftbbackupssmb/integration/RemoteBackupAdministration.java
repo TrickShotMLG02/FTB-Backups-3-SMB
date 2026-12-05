@@ -5,6 +5,7 @@ import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupDownloader;
 import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupEntry;
 import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupInventory;
 import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupInventoryResult;
+import com.trickshotmlg.ftbbackupssmb.backup.ManagedBackup;
 import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupVerificationResult;
 import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupVerifier;
 import com.trickshotmlg.ftbbackupssmb.smb.SmbConfiguration;
@@ -66,6 +67,12 @@ public final class RemoteBackupAdministration {
 
     <T> Prepared<T> prepare(Request<T> request) {
         Objects.requireNonNull(request);
+        if (request.archiveFilename != null) {
+            try { validateArchiveFilename(request.archiveFilename); }
+            catch (OperationProblem invalidSelection) {
+                return new Prepared<>(request, null, null, downloadDirectory, invalidSelection.failure);
+            }
+        }
         try {
             SmbAddonSettings snapshot = Objects.requireNonNull(settings.get(), "SMB settings snapshot");
             // SmbStorage is created with the configured directory as its root, matching SmbArchivalWorkflow.
@@ -162,6 +169,7 @@ public final class RemoteBackupAdministration {
                 successful = inventory.complete();
             }
             case INSPECT -> {
+                validateArchiveFilename(prepared.request.archiveFilename);
                 RemoteBackupInventoryResult inventory = new RemoteBackupInventory(storage).scan(prepared.directory);
                 Optional<RemoteBackupEntry> entry = findExact(inventory, prepared.directory, prepared.request.archiveFilename);
                 value = new RemoteBackupInspection(entry, inventory.complete(), inventory.diagnostics());
@@ -188,16 +196,7 @@ public final class RemoteBackupAdministration {
 
     private static RemoteBackupEntry select(Prepared<?> prepared, Storage storage) throws OperationProblem {
         String filename = prepared.request.archiveFilename;
-        try {
-            RemotePath leaf = RemotePath.of(filename);
-            if (leaf.segments().size() != 1 || !leaf.toString().equals(filename)
-                    || !filename.toLowerCase(Locale.ROOT).endsWith(".zip") || filename.endsWith(".part"))
-                throw new IllegalArgumentException();
-        } catch (IllegalArgumentException unsafe) {
-            throw new OperationProblem(new RemoteBackupOperationResult.Failure(
-                    RemoteBackupOperationResult.FailureKind.INVALID_SELECTION,
-                    "Select an exact safe ZIP filename from the remote inventory", Optional.empty()));
-        }
+        validateArchiveFilename(filename);
         RemoteBackupInventoryResult inventory = new RemoteBackupInventory(storage).scan(prepared.directory);
         if (!inventory.complete()) {
             throw new OperationProblem(new RemoteBackupOperationResult.Failure(
@@ -207,6 +206,20 @@ public final class RemoteBackupAdministration {
         return findExact(inventory, prepared.directory, filename).orElseThrow(() -> new OperationProblem(
                 new RemoteBackupOperationResult.Failure(RemoteBackupOperationResult.FailureKind.ARCHIVE_NOT_FOUND,
                         "The exact archive filename is not present in the configured remote inventory", Optional.empty())));
+    }
+
+    private static void validateArchiveFilename(String filename) throws OperationProblem {
+        try {
+            RemotePath leaf = RemotePath.of(filename);
+            if (leaf.segments().size() != 1 || !leaf.toString().equals(filename)
+                    || !filename.toLowerCase(Locale.ROOT).endsWith(".zip") || filename.endsWith(".part"))
+                throw new IllegalArgumentException();
+            ManagedBackup.validateArchivePath(leaf);
+        } catch (IllegalArgumentException unsafe) {
+            throw new OperationProblem(new RemoteBackupOperationResult.Failure(
+                    RemoteBackupOperationResult.FailureKind.INVALID_SELECTION,
+                    "Select an exact safe ZIP filename from the remote inventory", Optional.empty()));
+        }
     }
 
     private static Optional<RemoteBackupEntry> findExact(RemoteBackupInventoryResult inventory, RemotePath directory, String filename) {

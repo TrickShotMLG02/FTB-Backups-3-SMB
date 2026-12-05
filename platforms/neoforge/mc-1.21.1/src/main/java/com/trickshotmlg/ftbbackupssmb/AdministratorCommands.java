@@ -2,6 +2,7 @@ package com.trickshotmlg.ftbbackupssmb;
 
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
 import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupInventoryResult;
 import com.trickshotmlg.ftbbackupssmb.integration.RemoteBackupAdministration;
 import com.trickshotmlg.ftbbackupssmb.integration.RemoteBackupOperationManager;
@@ -11,11 +12,16 @@ import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import com.trickshotmlg.ftbbackupssmb.integration.RemoteBackupInspection;
+import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupVerificationResult;
+
+import java.util.List;
+import java.util.function.Function;
 
 
 /** Registers the initial administrator command entry point for the Minecraft 1.21.1 target. */
 final class AdministratorCommands {
-    private static final String HELP = "FTBBackupsSMB administrator commands: help, list [page], status";
+    private static final String HELP = "FTBBackupsSMB administrator commands: help, list [page], info <backup>, verify <backup>, status";
 
     private AdministratorCommands() { }
 
@@ -30,7 +36,13 @@ final class AdministratorCommands {
                         .then(Commands.argument("page", IntegerArgumentType.integer(1))
                                 .executes(context -> list(context.getSource(), IntegerArgumentType.getInteger(context, "page")))))
                 .then(Commands.literal("status")
-                        .executes(context -> status(context.getSource()))));
+                        .executes(context -> status(context.getSource())))
+                .then(Commands.literal("info")
+                        .then(Commands.argument("backup", StringArgumentType.string())
+                                .executes(context -> inspect(context.getSource(), StringArgumentType.getString(context, "backup")))))
+                .then(Commands.literal("verify")
+                        .then(Commands.argument("backup", StringArgumentType.string())
+                                .executes(context -> verify(context.getSource(), StringArgumentType.getString(context, "backup"))))));
     }
 
     private static int showHelp(CommandSourceStack source) {
@@ -109,9 +121,60 @@ final class AdministratorCommands {
         return 1;
     }
 
+    private static int inspect(CommandSourceStack source, String filename) {
+        return submit(source, RemoteBackupAdministration.inspect(filename), BackupOperationMessages::inspection,
+                "Inspection");
+    }
+
+    private static int verify(CommandSourceStack source, String filename) {
+        return submit(source, RemoteBackupAdministration.verify(filename), BackupOperationMessages::verification,
+                "Verification");
+    }
+
+    private static <T> int submit(CommandSourceStack source, RemoteBackupAdministration.Request<T> request,
+                                  Function<T, List<String>> formatter, String label) {
+        RemoteBackupOperationManager manager = FTBBackupsSMB.administratorManager(source.getServer());
+        if (manager == null) {
+            source.sendFailure(Component.literal("Remote administrator operations are unavailable for this server"));
+            return 0;
+        }
+        RemoteBackupOperationManager.Submission<T> submission = manager.submit(request);
+        if (submission.status() == RemoteBackupOperationManager.SubmissionStatus.REJECTED_BUSY) {
+            source.sendFailure(Component.literal("Another remote administrator operation is already running"));
+            return 0;
+        }
+        if (submission.status() == RemoteBackupOperationManager.SubmissionStatus.REJECTED_SHUTDOWN) {
+            source.sendFailure(Component.literal("Remote administrator operations are shutting down"));
+            return 0;
+        }
+        source.sendSuccess(() -> Component.literal(label + " request accepted"), false);
+        MinecraftServer server = source.getServer();
+        ServerPlayer initiatingPlayer = source.getEntity() instanceof ServerPlayer player ? player : null;
+        submission.completion().orElseThrow().whenComplete((completion, failure) -> server.execute(() -> {
+            if (FTBBackupsSMB.administratorManager(server) != manager || !deliverable(source, initiatingPlayer, server)) return;
+            if (failure != null) {
+                source.sendFailure(Component.literal(label + " could not complete"));
+                return;
+            }
+            if (completion.result().isEmpty()) {
+                source.sendFailure(Component.literal(label + " did not complete"));
+                return;
+            }
+            RemoteBackupOperationResult<T> result = completion.result().orElseThrow();
+            result.value().ifPresent(value -> formatter.apply(value)
+                    .forEach(line -> source.sendSuccess(() -> Component.literal(line), false)));
+            result.failure().ifPresent(problem -> source.sendFailure(Component.literal(problem.message())));
+            result.closeFailure().ifPresent(problem -> source.sendFailure(Component.literal(
+                    "Result is preserved, but " + problem.message())));
+        }));
+        return 1;
+    }
+
     private static boolean deliverable(CommandSourceStack source, ServerPlayer player, MinecraftServer server) {
-        if (server.isStopped() || !source.hasPermission(3)) return false;
+        if (server.isStopped()) return false;
         if (player == null) return source.getEntity() == null;
-        return server.getPlayerList().getPlayer(player.getUUID()) == player;
+        var currentOperator = server.getPlayerList().getOps().get(player.getGameProfile());
+        return server.getPlayerList().getPlayer(player.getUUID()) == player
+                && currentOperator != null && currentOperator.getLevel() >= 3;
     }
 }

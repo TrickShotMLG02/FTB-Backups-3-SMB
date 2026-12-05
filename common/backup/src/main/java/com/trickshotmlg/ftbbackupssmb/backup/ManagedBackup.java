@@ -14,7 +14,7 @@ public record ManagedBackup(String ownerId, RemotePath archive, Instant complete
         if (size < 0 || !sha256.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("Invalid managed archive size or SHA-256");
     }
 
-    static void validateArchivePath(RemotePath archive) {
+    public static void validateArchivePath(RemotePath archive) {
         Objects.requireNonNull(archive, "archive");
         String name = archive.toString();
         if (archive.isRoot() || archive.segments().size() != 1 || name.endsWith(".part") || name.equals(".ftbbackupssmb")

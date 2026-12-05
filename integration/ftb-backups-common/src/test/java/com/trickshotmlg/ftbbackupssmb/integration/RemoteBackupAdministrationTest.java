@@ -72,6 +72,17 @@ class RemoteBackupAdministrationTest {
         assertEquals(0, state.mutations);
     }
 
+    @Test void inspectionRejectsUnsafeNamesBeforeOpeningStorage() throws Exception {
+        State state = new State(temp.resolve("unsafe-inspection-remote"));
+        RemoteBackupAdministration operations = admin(settings("archives", "direct", ""), ignored -> null, state,
+                Files.createDirectory(temp.resolve("unsafe-inspection-downloads")));
+
+        var result = operations.execute(RemoteBackupAdministration.inspect("../backup.zip"));
+
+        assertEquals(RemoteBackupOperationResult.FailureKind.INVALID_SELECTION, result.failure().orElseThrow().kind());
+        assertEquals(0, state.opens.get(), "invalid names are rejected before creating a storage connection");
+    }
+
     @Test void retentionSettingsDoNotGateReadOnlyInventoryAndIncompleteInventoryIsPreserved() throws Exception {
         State state = new State(temp.resolve("incomplete-remote"));
         putBackup(state, "managed.zip", "managed", true);
