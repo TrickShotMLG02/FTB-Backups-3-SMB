@@ -28,7 +28,7 @@ jobs:
           docker context show || true
           ls -l /var/run/docker.sock || true
       - name: Run Docker integration tests
-        run: ./gradlew --continue :common:storage-smb:integrationTest :common:storage-smb:jacocoIntegrationTestReport :common:backup:integrationTest :common:backup:jacocoIntegrationTestReport :integration:ftb-backups-common:integrationTest :integration:ftb-backups-common:jacocoIntegrationTestReport :platforms:neoforge:mc-1.21.1:integrationTest :platforms:neoforge:mc-1.21.1:jacocoIntegrationTestReport :platforms:neoforge:mc-1.21.11:integrationTest :platforms:neoforge:mc-1.21.11:jacocoIntegrationTestReport :platforms:neoforge:mc-26.1.2:integrationTest :platforms:neoforge:mc-26.1.2:jacocoIntegrationTestReport
+        run: ./gradlew --continue :common:storage-smb:integrationTest :common:storage-smb:jacocoIntegrationTestReport :common:backup:integrationTest :common:backup:jacocoIntegrationTestReport :integration:ftb-backups-common:integrationTest :integration:ftb-backups-common:jacocoIntegrationTestReport :tools:recovery-cli:integrationTest :platforms:neoforge:mc-1.21.1:integrationTest :platforms:neoforge:mc-1.21.1:jacocoIntegrationTestReport :platforms:neoforge:mc-1.21.11:integrationTest :platforms:neoforge:mc-1.21.11:jacocoIntegrationTestReport :platforms:neoforge:mc-26.1.2:integrationTest :platforms:neoforge:mc-26.1.2:jacocoIntegrationTestReport
       - uses: actions/upload-artifact@v4
         if: always()
         with:
