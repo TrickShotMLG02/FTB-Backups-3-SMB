@@ -5,8 +5,6 @@ import com.trickshotmlg.ftbbackupssmb.integration.RemoteBackupAdministration;
 import com.trickshotmlg.ftbbackupssmb.integration.RemoteBackupOperationManager;
 import com.trickshotmlg.ftbbackupssmb.smb.SmbStorage;
 import net.minecraft.server.MinecraftServer;
-import net.neoforged.neoforge.event.server.ServerStartingEvent;
-import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -15,7 +13,7 @@ import java.time.Duration;
 import java.util.IdentityHashMap;
 import java.util.Map;
 
-/** Owns one remote administrator manager for each active 1.21.1 server instance. */
+/** Owns one remote administrator manager for each active Minecraft server instance. */
 final class AdministratorOperationLifecycle {
     private static final Logger LOGGER = LoggerFactory.getLogger(AdministratorOperationLifecycle.class);
     private static final Duration SHUTDOWN_WAIT = Duration.ofSeconds(2);
@@ -23,8 +21,7 @@ final class AdministratorOperationLifecycle {
     private final Map<MinecraftServer, RemoteBackupOperationManager> managers = new IdentityHashMap<>();
     private RemoteBackupOperationManager unfinishedManager;
 
-    synchronized void serverStarting(ServerStartingEvent event) {
-        MinecraftServer server = event.getServer();
+    synchronized void serverStarting(MinecraftServer server) {
         if (managers.containsKey(server)) return;
         if (unfinishedManager != null) {
             RemoteBackupOperationManager.ShutdownResult status = unfinishedManager.shutdown(Duration.ZERO);
@@ -41,8 +38,8 @@ final class AdministratorOperationLifecycle {
         managers.put(server, new RemoteBackupOperationManager(administration));
     }
 
-    synchronized void serverStopping(ServerStoppingEvent event) {
-        RemoteBackupOperationManager manager = managers.remove(event.getServer());
+    synchronized void serverStopping(MinecraftServer server) {
+        RemoteBackupOperationManager manager = managers.remove(server);
         if (manager == null) return;
         RemoteBackupOperationManager.ShutdownResult result = manager.shutdown(SHUTDOWN_WAIT);
         if (!result.terminated()) {

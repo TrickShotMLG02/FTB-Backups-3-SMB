@@ -17,36 +17,41 @@ import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupVerificationResult;
 import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupDownloadResult;
 
 import java.util.List;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 
-/** Registers the initial administrator command entry point for the Minecraft 1.21.1 target. */
+/** Registers administrator commands using target-specific permission and lifecycle adapters. */
 final class AdministratorCommands {
     private static final String HELP = "FTBBackupsSMB administrator commands: help, list [page], info <backup>, verify <backup>, download <backup>, status";
 
     private AdministratorCommands() { }
 
-    static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
+    static void register(CommandDispatcher<CommandSourceStack> dispatcher,
+                         Predicate<CommandSourceStack> commandPermission,
+                         BiPredicate<MinecraftServer, ServerPlayer> completionPermission,
+                         Function<MinecraftServer, RemoteBackupOperationManager> managerProvider) {
         dispatcher.register(Commands.literal("ftbbackupssmb")
-                .requires(source -> source.hasPermission(3))
+                .requires(commandPermission)
                 .executes(context -> showHelp(context.getSource()))
                 .then(Commands.literal("help")
                         .executes(context -> showHelp(context.getSource())))
                 .then(Commands.literal("list")
-                        .executes(context -> list(context.getSource(), 1))
+                        .executes(context -> list(context.getSource(), 1, completionPermission, managerProvider))
                         .then(Commands.argument("page", IntegerArgumentType.integer(1))
-                                .executes(context -> list(context.getSource(), IntegerArgumentType.getInteger(context, "page")))))
+                                .executes(context -> list(context.getSource(), IntegerArgumentType.getInteger(context, "page"), completionPermission, managerProvider))))
                 .then(Commands.literal("status")
-                        .executes(context -> status(context.getSource())))
+                        .executes(context -> status(context.getSource(), managerProvider)))
                 .then(Commands.literal("info")
                         .then(Commands.argument("backup", StringArgumentType.string())
-                                .executes(context -> inspect(context.getSource(), StringArgumentType.getString(context, "backup")))))
+                                .executes(context -> inspect(context.getSource(), StringArgumentType.getString(context, "backup"), completionPermission, managerProvider))))
                 .then(Commands.literal("verify")
                         .then(Commands.argument("backup", StringArgumentType.string())
-                                .executes(context -> verify(context.getSource(), StringArgumentType.getString(context, "backup")))))
+                                .executes(context -> verify(context.getSource(), StringArgumentType.getString(context, "backup"), completionPermission, managerProvider))))
                 .then(Commands.literal("download")
                         .then(Commands.argument("backup", StringArgumentType.string())
-                                .executes(context -> download(context.getSource(), StringArgumentType.getString(context, "backup"))))));
+                                .executes(context -> download(context.getSource(), StringArgumentType.getString(context, "backup"), completionPermission, managerProvider)))));
     }
 
     private static int showHelp(CommandSourceStack source) {
@@ -54,8 +59,9 @@ final class AdministratorCommands {
         return 1;
     }
 
-    private static int status(CommandSourceStack source) {
-        RemoteBackupOperationManager manager = FTBBackupsSMB.administratorManager(source.getServer());
+    private static int status(CommandSourceStack source,
+                              Function<MinecraftServer, RemoteBackupOperationManager> managerProvider) {
+        RemoteBackupOperationManager manager = managerProvider.apply(source.getServer());
         String text;
         if (manager == null) {
             text = "Remote administrator operations are unavailable";
@@ -70,8 +76,10 @@ final class AdministratorCommands {
         return 1;
     }
 
-    private static int list(CommandSourceStack source, int page) {
-        RemoteBackupOperationManager manager = FTBBackupsSMB.administratorManager(source.getServer());
+    private static int list(CommandSourceStack source, int page,
+                            BiPredicate<MinecraftServer, ServerPlayer> completionPermission,
+                            Function<MinecraftServer, RemoteBackupOperationManager> managerProvider) {
+        RemoteBackupOperationManager manager = managerProvider.apply(source.getServer());
         if (manager == null) {
             source.sendFailure(Component.literal("Remote administrator operations are unavailable for this server"));
             return 0;
@@ -93,7 +101,8 @@ final class AdministratorCommands {
         MinecraftServer server = source.getServer();
         ServerPlayer initiatingPlayer = source.getEntity() instanceof ServerPlayer player ? player : null;
         submission.completion().orElseThrow().whenComplete((completion, failure) -> server.execute(() -> {
-            if (FTBBackupsSMB.administratorManager(server) != manager || !deliverable(source, initiatingPlayer, server)) return;
+            if (managerProvider.apply(server) != manager
+                    || !deliverable(source, initiatingPlayer, server, completionPermission)) return;
             if (failure != null) {
                 source.sendFailure(Component.literal("Remote inventory operation failed"));
                 return;
@@ -125,24 +134,32 @@ final class AdministratorCommands {
         return 1;
     }
 
-    private static int inspect(CommandSourceStack source, String filename) {
+    private static int inspect(CommandSourceStack source, String filename,
+                                BiPredicate<MinecraftServer, ServerPlayer> completionPermission,
+                                Function<MinecraftServer, RemoteBackupOperationManager> managerProvider) {
         return submit(source, RemoteBackupAdministration.inspect(filename), BackupOperationMessages::inspection,
-                "Inspection");
+                "Inspection", completionPermission, managerProvider);
     }
 
-    private static int verify(CommandSourceStack source, String filename) {
+    private static int verify(CommandSourceStack source, String filename,
+                              BiPredicate<MinecraftServer, ServerPlayer> completionPermission,
+                              Function<MinecraftServer, RemoteBackupOperationManager> managerProvider) {
         return submit(source, RemoteBackupAdministration.verify(filename), BackupOperationMessages::verification,
-                "Verification");
+                "Verification", completionPermission, managerProvider);
     }
 
-    private static int download(CommandSourceStack source, String filename) {
+    private static int download(CommandSourceStack source, String filename,
+                                BiPredicate<MinecraftServer, ServerPlayer> completionPermission,
+                                Function<MinecraftServer, RemoteBackupOperationManager> managerProvider) {
         return submit(source, RemoteBackupAdministration.download(filename), BackupOperationMessages::download,
-                "Download");
+                "Download", completionPermission, managerProvider);
     }
 
     private static <T> int submit(CommandSourceStack source, RemoteBackupAdministration.Request<T> request,
-                                  Function<T, List<String>> formatter, String label) {
-        RemoteBackupOperationManager manager = FTBBackupsSMB.administratorManager(source.getServer());
+                                  Function<T, List<String>> formatter, String label,
+                                  BiPredicate<MinecraftServer, ServerPlayer> completionPermission,
+                                  Function<MinecraftServer, RemoteBackupOperationManager> managerProvider) {
+        RemoteBackupOperationManager manager = managerProvider.apply(source.getServer());
         if (manager == null) {
             source.sendFailure(Component.literal("Remote administrator operations are unavailable for this server"));
             return 0;
@@ -160,7 +177,8 @@ final class AdministratorCommands {
         MinecraftServer server = source.getServer();
         ServerPlayer initiatingPlayer = source.getEntity() instanceof ServerPlayer player ? player : null;
         submission.completion().orElseThrow().whenComplete((completion, failure) -> server.execute(() -> {
-            if (FTBBackupsSMB.administratorManager(server) != manager || !deliverable(source, initiatingPlayer, server)) return;
+            if (managerProvider.apply(server) != manager
+                    || !deliverable(source, initiatingPlayer, server, completionPermission)) return;
             if (failure != null) {
                 source.sendFailure(Component.literal(label + " could not complete"));
                 return;
@@ -179,11 +197,11 @@ final class AdministratorCommands {
         return 1;
     }
 
-    private static boolean deliverable(CommandSourceStack source, ServerPlayer player, MinecraftServer server) {
+    private static boolean deliverable(CommandSourceStack source, ServerPlayer player, MinecraftServer server,
+                                       BiPredicate<MinecraftServer, ServerPlayer> completionPermission) {
         if (server.isStopped()) return false;
         if (player == null) return source.getEntity() == null;
-        var currentOperator = server.getPlayerList().getOps().get(player.getGameProfile());
         return server.getPlayerList().getPlayer(player.getUUID()) == player
-                && currentOperator != null && currentOperator.getLevel() >= 3;
+                && completionPermission.test(server, player);
     }
 }
