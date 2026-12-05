@@ -1,0 +1,29 @@
+Third-party runtime dependencies distributed with ftbbackupssmb-recovery:
+
+SMBJ 0.15.0 (com.hierynomus:smbj)
+Copyright (C) 2016 SMBJ Contributors
+Licensed under Apache-2.0. See licenses/Apache-2.0.txt.
+https://github.com/hierynomus/smbj
+
+asn-one 0.6.0 (com.hierynomus:asn-one)
+Copyright 2016 Jeroen van Erp
+Licensed under Apache-2.0. See licenses/Apache-2.0.txt.
+https://github.com/hierynomus/asn-one
+
+Mbassador 1.3.2 (net.engio:mbassador)
+Copyright (c) 2012 Benjamin Diedrichsen
+Licensed under the MIT License. See licenses/MIT.txt.
+https://github.com/bennidi/mbassador
+
+Bouncy Castle bcprov-jdk18on 1.85.2
+Distributed under the Bouncy Castle Licence. Its license text is preserved inside the dependency JAR.
+https://www.bouncycastle.org/
+
+SLF4J API and Simple provider 2.0.18 (org.slf4j)
+Licensed under the MIT License. See licenses/MIT.txt.
+https://www.slf4j.org/
+
+TomlJ 2.2.0 (org.tomlj:tomlj)
+TomlJ is licensed under Apache-2.0. See licenses/Apache-2.0.txt. Its JAR includes a relocated ANTLR 4 runtime;
+the ANTLR runtime is licensed under BSD-3-Clause. See licenses/ANTLR-4-BSD-3-Clause.txt.
+https://github.com/tomlj/tomlj
