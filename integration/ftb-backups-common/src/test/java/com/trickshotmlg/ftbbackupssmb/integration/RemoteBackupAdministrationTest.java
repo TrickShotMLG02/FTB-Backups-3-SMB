@@ -201,9 +201,13 @@ class RemoteBackupAdministrationTest {
             return new LocalStorage(second);
         }, Files.createDirectory(temp.resolve("async-downloads")));
         try (RemoteBackupOperationManager manager = new RemoteBackupOperationManager(admin)) {
+            assertFalse(manager.status().active());
+            assertFalse(manager.status().shuttingDown());
             var accepted = manager.submit(RemoteBackupAdministration.inventory());
             assertEquals(RemoteBackupOperationManager.SubmissionStatus.ACCEPTED, accepted.status());
             assertTrue(environmentEntered.await(5, TimeUnit.SECONDS));
+            assertTrue(manager.status().active());
+            assertEquals(RemoteBackupAdministration.Kind.INVENTORY, manager.status().operation().orElseThrow());
             current.set(settings("new-archives", "second-password", ""));
             var busy = manager.submit(RemoteBackupAdministration.inventory());
             assertEquals(RemoteBackupOperationManager.SubmissionStatus.REJECTED_BUSY, busy.status());

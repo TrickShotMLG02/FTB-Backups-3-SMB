@@ -102,6 +102,17 @@ public final class RemoteBackupOperationManager implements AutoCloseable {
         }
     }
 
+    /** Returns an immutable status view without contacting storage or retaining completed operation history. */
+    public StatusSnapshot status() {
+        synchronized (gate) {
+            Active<?> current = active;
+            return current == null
+                    ? new StatusSnapshot(shuttingDown, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), false)
+                    : new StatusSnapshot(shuttingDown, Optional.of(current.id), Optional.of(current.prepared.kind()),
+                    current.prepared.archiveFilename(), Optional.of(current.startedAt), current.cancellationRequested.get());
+        }
+    }
+
     /** Requests interruption and waits at most {@code timeout}; interruption does not prove a blocked SMB call stopped. */
     public ShutdownResult shutdown(Duration timeout) {
         Objects.requireNonNull(timeout);
@@ -153,6 +164,17 @@ public final class RemoteBackupOperationManager implements AutoCloseable {
 
     public record ShutdownResult(boolean terminated, boolean cancellationRequested, boolean callerInterrupted) { }
 
+    public record StatusSnapshot(boolean shuttingDown, Optional<UUID> operationId,
+                                 Optional<RemoteBackupAdministration.Kind> operation,
+                                 Optional<String> archiveFilename, Optional<Instant> startedAt,
+                                 boolean cancellationRequested) {
+        public StatusSnapshot {
+            Objects.requireNonNull(operationId); Objects.requireNonNull(operation);
+            Objects.requireNonNull(archiveFilename); Objects.requireNonNull(startedAt);
+        }
+        public boolean active() { return operationId.isPresent(); }
+    }
+
     /** Operation completion is immutable; its domain result remains available after resource-close failures. */
     public record OperationCompletion<T>(UUID operationId, CompletionStatus status,
                                          Optional<RemoteBackupOperationResult<T>> result,
@@ -196,6 +218,7 @@ public final class RemoteBackupOperationManager implements AutoCloseable {
         final CompletableFuture<OperationCompletion<T>> completion = new CompletableFuture<>();
         final AtomicBoolean cancellationRequested = new AtomicBoolean();
         final AtomicReference<Thread> worker = new AtomicReference<>();
+        final Instant startedAt = Instant.now();
         java.util.function.Supplier<CancellationRequest> cancellationRequester;
         volatile boolean finished;
         Active(RemoteBackupAdministration.Prepared<T> prepared) { this.prepared = prepared; }

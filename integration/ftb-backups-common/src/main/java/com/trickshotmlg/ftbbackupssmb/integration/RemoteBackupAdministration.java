@@ -285,6 +285,8 @@ public final class RemoteBackupAdministration {
             this.request = request; this.settings = settings; this.directory = directory;
             this.downloadDirectory = downloadDirectory; this.captureFailure = captureFailure;
         }
+        RemoteBackupAdministration.Kind kind() { return request.operation(); }
+        Optional<String> archiveFilename() { return request.archiveFilename(); }
     }
 
     private record DomainValue<T>(T value, boolean successful) { }
