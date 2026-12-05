@@ -10,14 +10,21 @@ import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.config.ModConfig;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
+import net.minecraft.server.MinecraftServer;
+import com.trickshotmlg.ftbbackupssmb.integration.RemoteBackupOperationManager;
 
 /** NeoForge entry point for the Minecraft 1.21.1 distribution. */
 @Mod(FTBBackupsSMB.MOD_ID)
 public final class FTBBackupsSMB {
     public static final String MOD_ID = "ftbbackupssmb";
+    private static volatile AdministratorOperationLifecycle administratorLifecycle;
 
     public FTBBackupsSMB(IEventBus modEventBus, ModContainer container) {
         container.registerConfig(ModConfig.Type.COMMON, SmbModConfig.SPEC, "ftbbackupssmb.toml");
+        AdministratorOperationLifecycle lifecycle = new AdministratorOperationLifecycle();
+        administratorLifecycle = lifecycle;
+        NeoForge.EVENT_BUS.addListener(lifecycle::serverStarting);
+        NeoForge.EVENT_BUS.addListener(lifecycle::serverStopping);
         NeoForge.EVENT_BUS.addListener(this::registerArchivalPlugin);
         NeoForge.EVENT_BUS.addListener(this::registerCommands);
     }
@@ -28,5 +35,10 @@ public final class FTBBackupsSMB {
 
     private void registerCommands(RegisterCommandsEvent event) {
         AdministratorCommands.register(event.getDispatcher());
+    }
+
+    static RemoteBackupOperationManager administratorManager(MinecraftServer server) {
+        AdministratorOperationLifecycle lifecycle = administratorLifecycle;
+        return lifecycle == null ? null : lifecycle.manager(server);
     }
 }

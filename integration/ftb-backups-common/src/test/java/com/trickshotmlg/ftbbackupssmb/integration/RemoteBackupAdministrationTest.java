@@ -167,6 +167,20 @@ class RemoteBackupAdministrationTest {
         assertEquals(0, state.mutations);
     }
 
+    @Test void verifiedDownloadCreatesOnlyItsConfiguredMissingDestinationDirectory() throws Exception {
+        State state = new State(temp.resolve("new-download-remote"));
+        putBackup(state, "managed.zip", "safe", true);
+        Path downloads = temp.resolve("server/ftbbackupssmb/downloads");
+        assertFalse(Files.exists(downloads));
+
+        var result = admin(settings("archives", "pass", ""), ignored -> null, state, downloads)
+                .execute(RemoteBackupAdministration.download("managed.zip"));
+
+        assertEquals(RemoteBackupOperationResult.Outcome.SUCCESS, result.outcome());
+        assertTrue(Files.isDirectory(downloads));
+        assertTrue(Files.isRegularFile(downloads.resolve("managed.zip")));
+    }
+
     @Test void asynchronousOperationsUseDedicatedWorkerCaptureSettingsAndRejectConcurrentWork() throws Exception {
         State first = new State(temp.resolve("async-first"));
         State second = new State(temp.resolve("async-second"));

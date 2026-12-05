@@ -13,6 +13,10 @@ import com.trickshotmlg.ftbbackupssmb.storage.Storage;
 import com.trickshotmlg.ftbbackupssmb.storage.StorageException;
 
 import java.nio.file.Path;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.FileAlreadyExistsException;
+import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -92,6 +96,17 @@ public final class RemoteBackupAdministration {
         } catch (RuntimeException resolutionFailure) {
             return failed(new RemoteBackupOperationResult.Failure(RemoteBackupOperationResult.FailureKind.INVALID_CONFIGURATION,
                     "Unable to resolve configured SMB credentials or connection settings", Optional.empty()));
+        }
+
+        if (prepared.request.kind == Kind.DOWNLOAD) {
+            try {
+                ensureDownloadDirectory(prepared.downloadDirectory);
+            } catch (IOException | SecurityException directoryFailure) {
+                return failed(new RemoteBackupOperationResult.Failure(
+                        RemoteBackupOperationResult.FailureKind.INVALID_CONFIGURATION,
+                        "The configured remote backup download directory is unavailable or contains a symbolic link",
+                        Optional.empty()));
+            }
         }
 
         Storage storage;
@@ -210,6 +225,24 @@ public final class RemoteBackupAdministration {
         for (Throwable cause = failure; cause != null; cause = cause.getCause())
             if (cause instanceof StorageException storageFailure) return Optional.of(storageFailure.kind());
         return Optional.empty();
+    }
+
+    /** Creates only the configured destination path, on the operation thread, refusing symbolic links in its path. */
+    private static void ensureDownloadDirectory(Path directory) throws IOException {
+        Path current = directory.getRoot();
+        if (current == null) throw new IOException("Download directory must be absolute");
+        for (Path component : directory) {
+            current = current.resolve(component);
+            if (Files.exists(current, LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.isSymbolicLink(current) || !Files.isDirectory(current, LinkOption.NOFOLLOW_LINKS))
+                    throw new IOException("Unsafe download directory component");
+            } else {
+                try { Files.createDirectory(current); }
+                catch (FileAlreadyExistsException raced) {
+                    if (Files.isSymbolicLink(current) || !Files.isDirectory(current, LinkOption.NOFOLLOW_LINKS)) throw raced;
+                }
+            }
+        }
     }
 
     private static RemoteBackupOperationResult.Failure storageFailure(Exception failure,
