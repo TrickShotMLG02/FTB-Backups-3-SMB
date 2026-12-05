@@ -167,6 +167,30 @@ class SmbArchivalWorkflowTest {
     }
 
     @Test
+    void remoteRestorationAllowsTheFtbGameDirectoryContainingPrivateStaging() throws Exception {
+        Path gameDirectory = Files.createDirectory(temp.resolve("ftb-game-directory"));
+        Path worldFile = Files.writeString(Files.createDirectories(gameDirectory.resolve("recovery_world")).resolve("level.dat"),
+                "modified level data");
+        Path archivedWorldFile = Files.writeString(temp.resolve("archived-level.dat"), "restored level data");
+        Path archive = gameDirectory.resolve("ftbbackups3/recovery.zip");
+        LocalStorage storage = openLocalStorage(temp.resolve("game-directory-restore-storage"));
+        SmbAddonSettings settings = remoteRestoreSettings();
+        SmbArchivalWorkflow workflow = new SmbArchivalWorkflow(() -> settings, key -> "restore-password", config -> storage);
+        workflow.createArchive(archive,
+                new MapBuilder().add(archivedWorldFile, "recovery_world/level.dat").values(), 5, null, null);
+        assertFalse(Files.exists(archive), "the setup simulates delete_local_after_upload");
+
+        workflow.restoreArchive(archive, gameDirectory, null);
+
+        assertEquals("restored level data", Files.readString(worldFile));
+        assertFalse(Files.exists(archive), "restoration must not recreate the indexed local archive");
+        Path staging = archive.getParent().resolve(".ftbbackupssmb-restore-staging");
+        try (var entries = Files.list(staging)) {
+            assertEquals(0, entries.count(), "the private operation directory is cleaned after restoring to the game directory");
+        }
+    }
+
+    @Test
     void preparationFailuresDoNotTouchTheRestorationDestination() throws Exception {
         Path source = Files.writeString(temp.resolve("remote-failure-source.txt"), "trusted bytes");
         Path archive = temp.resolve("backups/remote-failure.zip");

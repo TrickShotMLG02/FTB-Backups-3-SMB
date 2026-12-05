@@ -207,7 +207,7 @@ public final class SmbArchivalWorkflow {
         Throwable extractionFailure = null;
         try {
             boolean remotePrepared = prepared.source() == PreparedRestoreArchive.Source.VERIFIED_REMOTE;
-            if (remotePrepared && pathsOverlap(destination.toAbsolutePath().normalize(), stagingRoot)) {
+            if (remotePrepared && destinationIsWithinStaging(destination.toAbsolutePath().normalize(), stagingRoot)) {
                 throw new IOException("Restoration destination overlaps private archive staging");
             }
             List<Path> protectedArchives = new ArrayList<>();
@@ -237,10 +237,11 @@ public final class SmbArchivalWorkflow {
         }
     }
 
-    private static boolean pathsOverlap(Path first, Path second) throws IOException {
-        if (first.startsWith(second) || second.startsWith(first)) return true;
-        return Files.exists(first, LinkOption.NOFOLLOW_LINKS) && Files.exists(second, LinkOption.NOFOLLOW_LINKS)
-                && Files.isSameFile(first, second);
+    private static boolean destinationIsWithinStaging(Path destination, Path stagingRoot) throws IOException {
+        if (destination.startsWith(stagingRoot)) return true;
+        return Files.exists(destination, LinkOption.NOFOLLOW_LINKS)
+                && Files.exists(stagingRoot, LinkOption.NOFOLLOW_LINKS)
+                && Files.isSameFile(destination, stagingRoot);
     }
 
     private static final class DestinationLock {
