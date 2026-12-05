@@ -101,7 +101,122 @@ class SmbArchivalWorkflowTest {
         offline.restoreArchive(archive, temp.resolve("restored"), progress::add);
 
         assertEquals("offline restore", Files.readString(temp.resolve("restored/world/source.txt")));
+        assertTrue(Files.isRegularFile(archive), "local restore borrows and preserves the indexed archive");
         assertEquals(List.of("world/source.txt"), progress);
+    }
+
+    @Test
+    void corruptExistingLocalArchiveDoesNotTriggerRemoteFallback() throws Exception {
+        Path corrupt = Files.write(temp.resolve("corrupt-local-backup.zip"), new byte[]{1, 2, 3});
+        SmbArchivalWorkflow workflow = new SmbArchivalWorkflow(
+                () -> { throw new AssertionError("local archive rejection must not read SMB settings"); },
+                name -> { throw new AssertionError("local archive rejection must not resolve credentials"); },
+                configuration -> { throw new AssertionError("local archive rejection must not open SMB"); });
+
+        RestoreArchivePreparer.PreparationException failure = assertThrows(RestoreArchivePreparer.PreparationException.class,
+                () -> workflow.restoreArchive(corrupt, temp.resolve("corrupt-local-destination"), null));
+
+        assertEquals(RestoreArchivePreparer.Reason.INVALID_LOCAL_ARCHIVE, failure.reason());
+        assertFalse(Files.exists(temp.resolve("corrupt-local-destination")));
+        assertArrayEquals(new byte[]{1, 2, 3}, Files.readAllBytes(corrupt));
+    }
+
+    @Test
+    void restoresMissingLocalArchiveFromVerifiedRemoteCopyWithOverlayProgressAndCleanup() throws Exception {
+        Path source = Files.writeString(temp.resolve("remote-restore-source.txt"), "remote restored world");
+        Path archive = temp.resolve("backups/remote-restore.zip");
+        Path remoteRoot = temp.resolve("remote-restore-storage");
+        LocalStorage storage = openLocalStorage(remoteRoot);
+        SmbAddonSettings settings = remoteRestoreSettings();
+        SmbArchivalWorkflow workflow = new SmbArchivalWorkflow(() -> settings, key -> "restore-password", config -> storage);
+        workflow.createArchive(archive, new MapBuilder().add(source, "world/marker.txt").values(), 5, null, null);
+        assertFalse(Files.exists(archive), "the setup simulates delete_local_after_upload");
+        var records = new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage,
+                RemotePath.of(""), "workflow-test").list();
+        assertEquals(1, records.size());
+        SmbArchivalWorkflow restoreWorkflow = new SmbArchivalWorkflow(() -> settings(), key -> "restore-password", config -> storage);
+
+        Path destination = Files.createDirectories(temp.resolve("remote-restore-destination"));
+        Files.writeString(destination.resolve("unrelated.txt"), "preserve this overlay file");
+        List<String> progress = new ArrayList<>();
+        int closesBeforeRestore = storage.closeCalls;
+
+        restoreWorkflow.restoreArchive(archive, destination, file -> {
+            assertEquals(closesBeforeRestore + 1, storage.closeCalls, "SMB storage is closed before extraction begins");
+            progress.add(file);
+        });
+
+        assertEquals("remote restored world", Files.readString(destination.resolve("world/marker.txt")));
+        assertEquals("preserve this overlay file", Files.readString(destination.resolve("unrelated.txt")));
+        assertEquals(List.of("world/marker.txt"), progress);
+        assertFalse(Files.exists(archive), "remote fallback does not recreate the indexed local archive");
+        Path staging = archive.getParent().resolve(".ftbbackupssmb-restore-staging");
+        try (var entries = Files.list(staging)) { assertEquals(0, entries.count(), "prepared archive staging is cleaned"); }
+        assertEquals(records, new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage,
+                RemotePath.of(""), "workflow-test").list());
+    }
+
+    @Test
+    void preparationFailuresDoNotTouchTheRestorationDestination() throws Exception {
+        Path source = Files.writeString(temp.resolve("remote-failure-source.txt"), "trusted bytes");
+        Path archive = temp.resolve("backups/remote-failure.zip");
+        LocalStorage storage = openLocalStorage(temp.resolve("remote-failure-storage"));
+        SmbAddonSettings settings = remoteRestoreSettings();
+        SmbArchivalWorkflow workflow = new SmbArchivalWorkflow(() -> settings, key -> "restore-password", config -> storage);
+        workflow.createArchive(archive, new MapBuilder().add(source, "world/marker.txt").values(), 5, null, null);
+
+        Path destination = Files.createDirectories(temp.resolve("failed-restore-destination"));
+        Files.writeString(destination.resolve("sentinel.txt"), "untouched");
+        byte[] replacement = Files.readAllBytes(storage.file("remote-failure.zip"));
+        replacement[replacement.length / 2] ^= 1;
+        Files.write(storage.file("remote-failure.zip"), replacement);
+
+        RestoreArchivePreparer.PreparationException failure = assertThrows(RestoreArchivePreparer.PreparationException.class,
+                () -> workflow.restoreArchive(archive, destination, null));
+        assertEquals(RestoreArchivePreparer.Reason.INTEGRITY_FAILURE, failure.reason());
+        assertEquals("untouched", Files.readString(destination.resolve("sentinel.txt")));
+        try (var entries = Files.list(destination)) {
+            assertEquals(1, entries.count(), "preparation failure occurs before extraction writes");
+        }
+        Path staging = archive.getParent().resolve(".ftbbackupssmb-restore-staging");
+        try (var entries = Files.list(staging)) { assertEquals(0, entries.count()); }
+    }
+
+    @Test
+    void extractionFailureCleansPreparedArchiveAndKeepsOriginalFailure() throws Exception {
+        Path source = Files.writeString(temp.resolve("extract-failure-source.txt"), "extract me");
+        Path archive = temp.resolve("backups/extract-failure.zip");
+        LocalStorage storage = openLocalStorage(temp.resolve("extract-failure-storage"));
+        SmbArchivalWorkflow workflow = new SmbArchivalWorkflow(() -> remoteRestoreSettings(), key -> "restore-password", config -> storage);
+        workflow.createArchive(archive, new MapBuilder().add(source, "world/marker.txt").values(), 5, null, null);
+        Path destination = Files.createDirectory(temp.resolve("extract-failure-destination"));
+
+        IllegalStateException failure = assertThrows(IllegalStateException.class,
+                () -> workflow.restoreArchive(archive, destination, name -> { throw new IllegalStateException("progress failed"); }));
+
+        assertEquals("progress failed", failure.getMessage());
+        assertTrue(Files.exists(destination.resolve("world/marker.txt")), "extraction retains its established overlay semantics");
+        Path staging = archive.getParent().resolve(".ftbbackupssmb-restore-staging");
+        try (var entries = Files.list(staging)) { assertEquals(0, entries.count(), "prepared archive is cleaned after extraction failure"); }
+    }
+
+    @Test
+    void missingOrUnmanagedRemoteArchiveFailsWithoutExtraction() throws Exception {
+        Path destination = Files.createDirectories(temp.resolve("unmanaged-restore-destination"));
+        Files.writeString(destination.resolve("sentinel.txt"), "keep");
+        LocalStorage storage = openLocalStorage(temp.resolve("unmanaged-restore-storage"));
+        SmbArchivalWorkflow workflow = new SmbArchivalWorkflow(() -> remoteRestoreSettings(), key -> "restore-password", config -> storage);
+        Path missing = temp.resolve("backups/missing-remote.zip");
+        RestoreArchivePreparer.PreparationException missingFailure = assertThrows(RestoreArchivePreparer.PreparationException.class,
+                () -> workflow.restoreArchive(missing, destination, null));
+        assertEquals(RestoreArchivePreparer.Reason.REMOTE_ARCHIVE_MISSING, missingFailure.reason());
+
+        Files.write(storage.file("unmanaged-remote.zip"), Files.readAllBytes(createZip("untrusted", temp.resolve("unmanaged-fixture.zip"))));
+        RestoreArchivePreparer.PreparationException unmanagedFailure = assertThrows(RestoreArchivePreparer.PreparationException.class,
+                () -> workflow.restoreArchive(temp.resolve("backups/unmanaged-remote.zip"), destination, null));
+        assertEquals(RestoreArchivePreparer.Reason.UNMANAGED_ARCHIVE, unmanagedFailure.reason());
+        assertEquals("keep", Files.readString(destination.resolve("sentinel.txt")));
+        try (var entries = Files.list(destination)) { assertEquals(1, entries.count()); }
     }
 
     @Test
@@ -295,6 +410,21 @@ class SmbArchivalWorkflowTest {
     private static SmbAddonSettings retentionSettings() {
         return new SmbAddonSettings("server", 445, "share", "backups", "", "backup", "TEST_PASSWORD", "",
                 5, 15, false, false, VerificationPolicy.SHA256, false, true, "workflow-test", 2, 0, 0);
+    }
+
+    private static SmbAddonSettings remoteRestoreSettings() {
+        return new SmbAddonSettings("server", 445, "share", "backups", "", "backup", "TEST_PASSWORD", "",
+                5, 15, false, false, VerificationPolicy.SHA256, true, true, "workflow-test", 5, 0, 0);
+    }
+
+    private static Path createZip(String contents, Path archive) throws IOException {
+        try (var output = Files.newOutputStream(archive);
+             var zip = new java.util.zip.ZipOutputStream(output)) {
+            zip.putNextEntry(new java.util.zip.ZipEntry("marker.txt"));
+            zip.write(contents.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            zip.closeEntry();
+        }
+        return archive;
     }
 
     private static LocalStorage openLocalStorage(Path root) throws StorageException {

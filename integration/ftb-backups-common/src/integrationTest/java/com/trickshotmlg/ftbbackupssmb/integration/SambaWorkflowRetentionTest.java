@@ -9,6 +9,8 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.DockerImageName;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.*;
 import java.time.*;
 import java.util.*;
@@ -106,6 +108,67 @@ class SambaWorkflowRetentionTest {
         try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null))) {
             assertEquals(remoteBefore, archiveDigests(storage));
             assertEquals(ownershipBefore, new BackupOwnershipStore(storage, RemotePath.of(""), "restore-preparation").list());
+        }
+    }
+
+    @Test void sharedRestorationWorkflowRestoresDeletedLocalArchiveFromSambaAndRejectsCorruption() throws Exception {
+        String remoteDirectory = "workflow-restore-" + UUID.randomUUID();
+        var settings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE, remoteDirectory, "", USER, "", PASSWORD,
+                5, 20, false, false, VerificationPolicy.SHA256, true, true, "workflow-restore", 5, 0, 0);
+        SmbArchivalWorkflow workflow = new SmbArchivalWorkflow(() -> settings, ignored -> null, SmbStorage::new);
+        Path marker = Files.writeString(temp.resolve("workflow-restore-marker.txt"), "verified remote restore marker");
+        Path indexedArchive = Files.createDirectories(temp.resolve("workflow-restore-ftb-index")).resolve("survivor.zip");
+        workflow.createArchive(indexedArchive, Map.of(marker, "world/restore-marker.txt"), 6, null, null);
+        assertFalse(Files.exists(indexedArchive), "the original FTB archive was deleted after verified publication");
+        var restorationSettings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE, remoteDirectory, "", USER, "", PASSWORD,
+                5, 20, false, false, VerificationPolicy.SHA256, false);
+        SmbArchivalWorkflow restoreWorkflow = new SmbArchivalWorkflow(() -> restorationSettings, ignored -> null, SmbStorage::new);
+
+        byte[] originalArchive;
+        Map<String, String> archiveDigestsBefore;
+        List<ManagedBackup> ownershipBefore;
+        try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null))) {
+            try (InputStream input = storage.openInput(RemotePath.of("survivor.zip"))) {
+                originalArchive = input.readAllBytes();
+            }
+            archiveDigestsBefore = archiveDigests(storage);
+            ownershipBefore = new BackupOwnershipStore(storage, RemotePath.of(""), "workflow-restore").list();
+            assertEquals(1, ownershipBefore.size());
+
+            byte[] replacement = originalArchive.clone();
+            replacement[replacement.length / 2] ^= 1;
+            try (OutputStream output = storage.openOutput(RemotePath.of("survivor.zip"), true)) {
+                output.write(replacement);
+            }
+        }
+
+        Path failedDestination = Files.createDirectories(temp.resolve("workflow-restore-failed-destination"));
+        Files.writeString(failedDestination.resolve("sentinel.txt"), "unchanged");
+        var integrityFailure = assertThrows(RestoreArchivePreparer.PreparationException.class,
+                () -> restoreWorkflow.restoreArchive(indexedArchive, failedDestination, null));
+        assertEquals(RestoreArchivePreparer.Reason.INTEGRITY_FAILURE, integrityFailure.reason());
+        assertEquals("unchanged", Files.readString(failedDestination.resolve("sentinel.txt")));
+        try (var entries = Files.list(failedDestination)) { assertEquals(1, entries.count()); }
+
+        try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null));
+             OutputStream output = storage.openOutput(RemotePath.of("survivor.zip"), true)) {
+            output.write(originalArchive);
+        }
+
+        Path destination = Files.createDirectories(temp.resolve("workflow-restore-destination"));
+        Files.writeString(destination.resolve("unrelated.txt"), "overlay content remains");
+        List<String> progress = new ArrayList<>();
+        restoreWorkflow.restoreArchive(indexedArchive, destination, progress::add);
+        assertEquals("verified remote restore marker", Files.readString(destination.resolve("world/restore-marker.txt")));
+        assertEquals("overlay content remains", Files.readString(destination.resolve("unrelated.txt")));
+        assertEquals(List.of("world/restore-marker.txt"), progress);
+        assertFalse(Files.exists(indexedArchive), "remote fallback does not recreate a permanent local index archive");
+        Path staging = indexedArchive.getParent().resolve(".ftbbackupssmb-restore-staging");
+        try (var entries = Files.list(staging)) { assertEquals(0, entries.count(), "private archive staging is removed"); }
+
+        try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null))) {
+            assertEquals(archiveDigestsBefore, archiveDigests(storage));
+            assertEquals(ownershipBefore, new BackupOwnershipStore(storage, RemotePath.of(""), "workflow-restore").list());
         }
     }
 

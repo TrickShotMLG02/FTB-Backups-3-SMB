@@ -111,7 +111,7 @@ public final class RestoreArchivePreparer {
             throw failure;
         } catch (Error fatal) {
             try { deleteOwnedTree(operationDirectory); }
-            catch (IOException cleanupFailure) { fatal.addSuppressed(cleanupFailure); }
+            catch (IOException | RuntimeException cleanupFailure) { fatal.addSuppressed(cleanupFailure); }
             throw fatal;
         }
 
@@ -165,7 +165,7 @@ public final class RestoreArchivePreparer {
             try { storage.close(); }
             catch (Exception closeFailure) { fatal.addSuppressed(closeFailure); }
             try { deleteOwnedTree(operationDirectory); }
-            catch (IOException cleanupFailure) { fatal.addSuppressed(cleanupFailure); }
+            catch (IOException | RuntimeException cleanupFailure) { fatal.addSuppressed(cleanupFailure); }
             throw fatal;
         }
 
@@ -175,7 +175,7 @@ public final class RestoreArchivePreparer {
             try {
                 if (prepared != null) prepared.close();
                 else deleteOwnedTree(operationDirectory);
-            } catch (IOException cleanupFailure) {
+            } catch (IOException | RuntimeException cleanupFailure) {
                 fatal.addSuppressed(cleanupFailure);
             }
             throw fatal;
@@ -321,8 +321,9 @@ public final class RestoreArchivePreparer {
     private static void cleanupAfterFailure(Path ownedDirectory, PreparationException primary) throws PreparationException {
         try {
             deleteOwnedTree(ownedDirectory);
-        } catch (IOException cleanup) {
-            if (primary != null) primary.addSuppressed(new IOException("Operation-owned staging remains at " + ownedDirectory, cleanup));
+        } catch (IOException | SecurityException cleanup) {
+            IOException reported = cleanup instanceof IOException io ? io : new IOException("Staging cleanup was denied", cleanup);
+            if (primary != null) primary.addSuppressed(new IOException("Operation-owned staging remains at " + ownedDirectory, reported));
             else throw new PreparationException(Reason.STAGING_CLEANUP_FAILED,
                     "Operation-owned staging could not be removed at " + ownedDirectory, Optional.empty());
         }

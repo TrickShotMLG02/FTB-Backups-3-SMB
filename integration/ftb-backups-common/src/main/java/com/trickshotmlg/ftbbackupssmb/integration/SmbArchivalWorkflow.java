@@ -151,11 +151,55 @@ public final class SmbArchivalWorkflow {
         }
     }
 
-    /** Restores the validated local ZIP without resolving SMB credentials or opening a connection. */
+    /**
+     * Restores a validated local ZIP, or prepares a missing archive by exact filename from managed SMB storage.
+     * Remote lookup validates current ownership and content but cannot prove historical identity with an FTB index
+     * record. Extraction retains the existing overlay semantics and never replaces the destination directory.
+     */
     public void restoreArchive(Path archive, Path destination, Consumer<String> progress) throws IOException {
-        ZipArchives.extract(archive, destination, true, ExtractionLimits.defaults(), update -> {
-            if (!update.currentEntry().endsWith("/")) sendProgress(progress, update.currentEntry());
-        });
+        Objects.requireNonNull(archive);
+        Objects.requireNonNull(destination);
+        Path normalizedArchive = archive.toAbsolutePath().normalize();
+        Path archiveDirectory = normalizedArchive.getParent();
+        if (archiveDirectory == null) throw new IOException("Invalid FTB backup archive path");
+        Path stagingRoot = archiveDirectory.resolve(".ftbbackupssmb-restore-staging");
+        RestoreArchivePreparer preparer = new RestoreArchivePreparer(settings, environment, storageFactory, stagingRoot);
+        PreparedRestoreArchive prepared = preparer.prepare(normalizedArchive);
+        Throwable extractionFailure = null;
+        try {
+            if (prepared.source() == PreparedRestoreArchive.Source.VERIFIED_REMOTE
+                    && pathsOverlap(destination.toAbsolutePath().normalize(), stagingRoot)) {
+                throw new IOException("Restoration destination overlaps private archive staging");
+            }
+            ZipArchives.extract(prepared.archive(), destination, true, ExtractionLimits.defaults(), update -> {
+                if (!update.currentEntry().endsWith("/")) sendProgress(progress, update.currentEntry());
+            });
+        } catch (IOException | RuntimeException | Error failure) {
+            extractionFailure = failure;
+            throw failure;
+        } finally {
+            try {
+                prepared.close();
+            } catch (IOException cleanupFailure) {
+                if (extractionFailure != null) {
+                    extractionFailure.addSuppressed(cleanupFailure);
+                } else if (prepared.source() == PreparedRestoreArchive.Source.VERIFIED_REMOTE) {
+                    try {
+                        System.getLogger(SmbArchivalWorkflow.class.getName()).log(System.Logger.Level.WARNING,
+                                "Restoration completed, but private verified-archive staging cleanup failed at "
+                                        + prepared.archive().getParent() + ": " + cleanupFailure.getMessage());
+                    } catch (RuntimeException ignored) {
+                        // A logging failure cannot turn a completed restoration into an unsuccessful result.
+                    }
+                } else {
+                    throw cleanupFailure;
+                }
+            }
+        }
+    }
+
+    private static boolean pathsOverlap(Path first, Path second) {
+        return first.startsWith(second) || second.startsWith(first);
     }
 
     private static void notifyFileProgress(Set<String> fileNames, Consumer<String> progress, ArchiveProgress update) {

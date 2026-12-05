@@ -63,6 +63,7 @@ public final class PreparedRestoreArchive implements AutoCloseable {
         BasicFileAttributes directoryAttributes;
         try { directoryAttributes = Files.readAttributes(ownedDirectory, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS); }
         catch (NoSuchFileException missing) { closed = true; return; }
+        catch (SecurityException inaccessible) { throw new IOException("Prepared archive staging directory could not be inspected", inaccessible); }
         if (directoryAttributes.isSymbolicLink() || !directoryAttributes.isDirectory())
             throw new IOException("Prepared archive staging directory changed to an unsafe filesystem object");
 
@@ -77,10 +78,16 @@ public final class PreparedRestoreArchive implements AutoCloseable {
                 continue;
             }
             try { Files.deleteIfExists(normalized); }
-            catch (IOException cleanup) { if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup); }
+            catch (IOException | SecurityException cleanup) {
+                IOException reported = cleanup instanceof IOException io ? io : new IOException("Prepared archive file cleanup was denied", cleanup);
+                if (failure == null) failure = reported; else failure.addSuppressed(reported);
+            }
         }
         try { Files.deleteIfExists(ownedDirectory); }
-        catch (IOException cleanup) { if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup); }
+        catch (IOException | SecurityException cleanup) {
+            IOException reported = cleanup instanceof IOException io ? io : new IOException("Prepared archive directory cleanup was denied", cleanup);
+            if (failure == null) failure = reported; else failure.addSuppressed(reported);
+        }
         if (failure != null) throw failure;
         closed = true;
     }
