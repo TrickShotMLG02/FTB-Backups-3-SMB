@@ -45,6 +45,38 @@ class ZipArchivesTest {
         assertThrows(FileAlreadyExistsException.class,()->ZipArchives.extract(new ByteArrayInputStream(bytes.toByteArray()),dest,false,ExtractionLimits.defaults(),null));assertEquals("old",Files.readString(existing));
         ZipArchives.extract(new ByteArrayInputStream(bytes.toByteArray()),dest,true,ExtractionLimits.defaults(),null);assertEquals("new",Files.readString(existing));
     }
+    @Test void restorationExtractionRejectsSourceAndStagingResourceConflictsBeforeWrites() throws Exception {
+        Path destination=Files.createDirectory(temp.resolve("restore-source-destination"));
+        Path archive=destination.resolve("source.zip");Files.write(archive,zip("new.txt","must not be written","source.zip","replacement"));byte[] original=Files.readAllBytes(archive);
+        assertThrows(IOException.class,()->ZipArchives.extractRestorationArchive(archive,destination,true,ExtractionLimits.defaults(),null,List.of(archive),null));
+        assertArrayEquals(original,Files.readAllBytes(archive));
+        assertFalse(Files.exists(destination.resolve("new.txt")),"preflight rejects a later conflict before writing earlier entries");
+        try(var entries=Files.list(destination)){assertEquals(List.of(archive),entries.toList());}
+
+        Path externalArchive=Files.write(temp.resolve("external-source.zip"),zip("alias.zip","replacement"));
+        Path aliasDestination=Files.createDirectory(temp.resolve("restore-hard-link-destination"));
+        Path alias=aliasDestination.resolve("alias.zip");
+        boolean hardLinkCreated=true;
+        try{Files.createLink(alias,externalArchive);}catch(UnsupportedOperationException|IOException|SecurityException unavailable){hardLinkCreated=false;}
+        if(hardLinkCreated){
+            byte[] externalOriginal=Files.readAllBytes(externalArchive);
+            assertThrows(IOException.class,()->ZipArchives.extractRestorationArchive(externalArchive,aliasDestination,true,ExtractionLimits.defaults(),null,List.of(externalArchive),null));
+            assertArrayEquals(externalOriginal,Files.readAllBytes(externalArchive));
+            assertTrue(Files.isSameFile(alias,externalArchive));
+        }
+
+        Path stageArchive=Files.write(temp.resolve("stage-entry.zip"),zip("private-stage/partial.zip","conflict"));
+        Path stageDestination=temp.resolve("stage-conflict-destination");
+        assertThrows(IOException.class,()->ZipArchives.extractRestorationArchive(stageArchive,stageDestination,true,ExtractionLimits.defaults(),null,List.of(stageArchive),stageDestination.resolve("private-stage")));
+        assertFalse(Files.exists(stageDestination),"protected-entry validation happens before destination creation");
+
+        Path symlinkDestination=Files.createDirectory(temp.resolve("stage-alias-destination"));
+        Path operationStage=Files.createDirectory(temp.resolve("operation-stage"));
+        try{Files.createSymbolicLink(symlinkDestination.resolve("alias"),operationStage);}catch(UnsupportedOperationException|IOException|SecurityException unavailable){return;}
+        Path symlinkArchive=Files.write(temp.resolve("stage-alias.zip"),zip("safe.txt","not written","alias/payload.zip","conflict"));
+        assertThrows(IOException.class,()->ZipArchives.extractRestorationArchive(symlinkArchive,symlinkDestination,true,ExtractionLimits.defaults(),null,List.of(symlinkArchive),operationStage));
+        assertFalse(Files.exists(symlinkDestination.resolve("safe.txt")),"symlink aliases are rejected during preflight before earlier entries are written");
+    }
     @Test void rejectsTraversalDuplicatesCorruptionAndExtractionLimits() throws Exception {
         Path dest=Files.createDirectory(temp.resolve("safe"));
         byte[] traversal=zip("../escape","bad");assertThrows(IOException.class,()->ZipArchives.extract(new ByteArrayInputStream(traversal),dest,false,ExtractionLimits.defaults(),null));assertFalse(Files.exists(temp.resolve("escape")));

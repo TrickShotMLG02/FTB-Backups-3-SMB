@@ -1,5 +1,8 @@
 package com.trickshotmlg.ftbbackupssmb.integration;
 
+import com.trickshotmlg.ftbbackupssmb.archival.ArchiveEntry;
+import com.trickshotmlg.ftbbackupssmb.archival.ArchiveManifest;
+import com.trickshotmlg.ftbbackupssmb.archival.ZipArchives;
 import com.trickshotmlg.ftbbackupssmb.backup.VerificationPolicy;
 import com.trickshotmlg.ftbbackupssmb.smb.SmbConfiguration;
 import com.trickshotmlg.ftbbackupssmb.storage.FileMetadata;
@@ -19,6 +22,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -154,6 +160,10 @@ class SmbArchivalWorkflowTest {
         try (var entries = Files.list(staging)) { assertEquals(0, entries.count(), "prepared archive staging is cleaned"); }
         assertEquals(records, new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage,
                 RemotePath.of(""), "workflow-test").list());
+
+        assertThrows(IOException.class, () -> restoreWorkflow.restoreArchive(archive, staging, null),
+                "the operation staging root cannot also be an extraction destination");
+        try (var entries = Files.list(staging)) { assertEquals(0, entries.count(), "overlap rejection cleans the prepared copy"); }
     }
 
     @Test
@@ -217,6 +227,53 @@ class SmbArchivalWorkflowTest {
         assertEquals(RestoreArchivePreparer.Reason.UNMANAGED_ARCHIVE, unmanagedFailure.reason());
         assertEquals("keep", Files.readString(destination.resolve("sentinel.txt")));
         try (var entries = Files.list(destination)) { assertEquals(1, entries.count()); }
+    }
+
+    @Test
+    void simultaneousRestorationsToTheSameDestinationAreSerialized() throws Exception {
+        Path payload = Files.writeString(temp.resolve("serialized-restore-source.txt"), "same destination");
+        Path archive = temp.resolve("serialized-restore.zip");
+        ZipArchives.create(ArchiveManifest.of(List.of(ArchiveEntry.file(payload, "world/marker.txt"))), archive, 5, null);
+        Path destination = Files.createDirectory(temp.resolve("serialized-restore-destination"));
+        SmbArchivalWorkflow workflow = new SmbArchivalWorkflow(
+                () -> { throw new AssertionError("local restoration must not consult SMB"); },
+                name -> { throw new AssertionError("local restoration must not resolve credentials"); },
+                configuration -> { throw new AssertionError("local restoration must not connect"); });
+        CountDownLatch firstEntry = new CountDownLatch(1), releaseFirst = new CountDownLatch(1);
+        CountDownLatch secondStarted = new CountDownLatch(1), secondEntry = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread first = new Thread(() -> {
+            try {
+                workflow.restoreArchive(archive, destination, file -> {
+                    firstEntry.countDown();
+                    try { assertTrue(releaseFirst.await(5, TimeUnit.SECONDS)); }
+                    catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); throw new RuntimeException(interrupted); }
+                });
+            } catch (Throwable problem) { failure.compareAndSet(null, problem); }
+        }, "restore-first-test");
+        first.start();
+        assertTrue(firstEntry.await(5, TimeUnit.SECONDS));
+
+        Thread second = new Thread(() -> {
+            secondStarted.countDown();
+            try { workflow.restoreArchive(archive, destination, file -> secondEntry.countDown()); }
+            catch (Throwable problem) { failure.compareAndSet(null, problem); }
+        }, "restore-second-test");
+        second.start();
+        assertTrue(secondStarted.await(5, TimeUnit.SECONDS));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (second.getState() != Thread.State.WAITING && System.nanoTime() < deadline) Thread.onSpinWait();
+        assertEquals(Thread.State.WAITING, second.getState(), "the second restore waits on the per-destination lock");
+        assertEquals(1, secondEntry.getCount(), "the second extraction has not started");
+
+        releaseFirst.countDown();
+        first.join(TimeUnit.SECONDS.toMillis(5));
+        second.join(TimeUnit.SECONDS.toMillis(5));
+        assertFalse(first.isAlive());
+        assertFalse(second.isAlive());
+        assertNull(failure.get());
+        assertEquals(0, secondEntry.getCount());
+        assertEquals("same destination", Files.readString(destination.resolve("world/marker.txt")));
     }
 
     @Test

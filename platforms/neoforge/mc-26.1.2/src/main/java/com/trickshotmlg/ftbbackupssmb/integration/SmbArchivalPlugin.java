@@ -32,6 +32,7 @@ public final class SmbArchivalPlugin implements IArchivalPlugin {
 
     @Override
     public void restoreArchive(RestorationContext context) throws Exception {
-        workflow.restoreArchive(context.archivePath(), context.destinationFolder(), context::notifyProcessingFile);
+        workflow.restoreArchive(context.archivePath(), context.destinationFolder(), context::notifyProcessingFile,
+                message -> context.logger().warn("{}", message));
     }
 }

@@ -80,20 +80,66 @@ public final class ZipArchives {
         try(InputStream in=Files.newInputStream(archive)){return extract(in,destination,overwrite,limits,progress);}
     }
 
+    /**
+     * Restoration-specific extraction that rejects archive entries targeting protected source files or a protected
+     * operation directory before writing destination files. Existing local archive paths may be included even when
+     * they are currently absent, protecting against an archive appearing during preparation.
+     */
+    public static ArchiveResult extractRestorationArchive(Path archive,Path destination,boolean overwrite,
+            ExtractionLimits limits,Consumer<ArchiveProgress> progress,Collection<Path> protectedFiles,
+            Path protectedDirectory) throws IOException {
+        Objects.requireNonNull(protectedFiles);
+        validate(archive,limits,destination,protectedFiles,protectedDirectory);
+        try(InputStream in=Files.newInputStream(archive)){return extract(in,destination,overwrite,limits,progress);}
+    }
+
     /** Fully reads a seekable archive, validating central directory, paths, duplicates and entry CRCs. */
     public static ArchiveResult validate(Path archive,ExtractionLimits limits) throws IOException {
+        return validate(archive,limits,null,List.of(),null);
+    }
+
+    private static ArchiveResult validate(Path archive,ExtractionLimits limits,Path destination,
+            Collection<Path> protectedFiles,Path protectedDirectory) throws IOException {
         Objects.requireNonNull(limits); long entries=0,files=0,dirs=0,total=0,compressed=Files.size(archive);
+        Path root=destination==null?null:destination.toAbsolutePath().normalize();
+        Path protectedRoot=protectedDirectory==null?null:protectedDirectory.toAbsolutePath().normalize();
+        List<Path> protectedPaths=protectedFiles.stream().map(path->path.toAbsolutePath().normalize()).toList();
         Set<String> names=new HashSet<>(); Map<String,ArchiveEntry.Type> types=new HashMap<>(); byte[] buffer=new byte[BUFFER];
         try(ZipFile zip=new ZipFile(archive.toFile())) {
             Enumeration<? extends ZipEntry> all=zip.entries();
             while(all.hasMoreElements()) { ZipEntry e=all.nextElement(); if(++entries>limits.maxEntries())throw new IOException("Archive entry limit exceeded");
-                String raw=e.getName();String key;try{key=String.join("/",ArchivePaths.validate(raw.endsWith("/")?raw.substring(0,raw.length()-1):raw));}catch(IllegalArgumentException ex){throw new IOException("Unsafe ZIP entry path",ex);}
+                String raw=e.getName();String entryName=raw.endsWith("/")?raw.substring(0,raw.length()-1):raw;String key;try{key=String.join("/",ArchivePaths.validate(entryName));}catch(IllegalArgumentException ex){throw new IOException("Unsafe ZIP entry path",ex);}
                 if(!names.add(key))throw new IOException("Duplicate ZIP entry: "+key); ArchiveEntry.Type type=e.isDirectory()?ArchiveEntry.Type.DIRECTORY:ArchiveEntry.Type.FILE;checkConflict(types,key,type);types.put(key,type);
+                if(root!=null) {
+                    Path target=ArchivePaths.resolveContained(root,entryName).toAbsolutePath().normalize();
+                    rejectProtectedTarget(target,type,protectedPaths,protectedRoot);
+                }
                 if(type==ArchiveEntry.Type.DIRECTORY){dirs++;continue;} files++; long size=0;
                 try(InputStream in=zip.getInputStream(e)){int n;while((n=in.read(buffer))!=-1){size=Math.addExact(size,n);total=Math.addExact(total,n);if(size>limits.maxEntryBytes()||total>limits.maxTotalBytes())throw new IOException("Archive validation byte limit exceeded");}}
             }
         } catch(ZipException e){throw new IOException("Invalid ZIP archive",e);}
         return new ArchiveResult(files,dirs,total,compressed);
+    }
+
+    private static void rejectProtectedTarget(Path target,ArchiveEntry.Type type,Collection<Path> protectedFiles,
+            Path protectedDirectory) throws IOException {
+        for(Path protectedFile:protectedFiles) {
+            if(target.equals(protectedFile) || target.startsWith(protectedFile)
+                    || (type==ArchiveEntry.Type.FILE && protectedFile.startsWith(target)))
+                throw new IOException("Archive entry conflicts with a protected restoration archive");
+            if(Files.exists(target,LinkOption.NOFOLLOW_LINKS) && Files.exists(protectedFile,LinkOption.NOFOLLOW_LINKS)
+                    && Files.isSameFile(target,protectedFile))
+                throw new IOException("Archive entry aliases a protected restoration archive");
+        }
+        if(protectedDirectory!=null) {
+            if(target.equals(protectedDirectory) || target.startsWith(protectedDirectory)
+                    || (type==ArchiveEntry.Type.FILE && protectedDirectory.startsWith(target)))
+                throw new IOException("Archive entry conflicts with operation-owned restoration staging");
+            for(Path ancestor=target;ancestor!=null;ancestor=ancestor.getParent())
+                if(Files.exists(ancestor,LinkOption.NOFOLLOW_LINKS) && Files.exists(protectedDirectory,LinkOption.NOFOLLOW_LINKS)
+                        && Files.isSameFile(ancestor,protectedDirectory))
+                    throw new IOException("Archive entry aliases operation-owned restoration staging");
+        }
     }
 
     private static void checkConflict(Map<String,ArchiveEntry.Type> types,String name,ArchiveEntry.Type type)throws IOException {

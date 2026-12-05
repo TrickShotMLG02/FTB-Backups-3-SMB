@@ -13,6 +13,7 @@ import com.trickshotmlg.ftbbackupssmb.backup.ManagedBackup;
 import com.trickshotmlg.ftbbackupssmb.backup.RetentionService;
 import com.trickshotmlg.ftbbackupssmb.backup.RetentionResult;
 import com.trickshotmlg.ftbbackupssmb.backup.RetentionPolicy;
+import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupDownloadResult;
 import com.trickshotmlg.ftbbackupssmb.smb.SmbConfiguration;
 import com.trickshotmlg.ftbbackupssmb.storage.RemotePath;
 import com.trickshotmlg.ftbbackupssmb.storage.Storage;
@@ -27,8 +28,13 @@ import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -36,6 +42,7 @@ import java.util.function.Supplier;
 
 /** Shared local-archive replication and restoration workflow for FTB API adapters. */
 public final class SmbArchivalWorkflow {
+    private static final ConcurrentMap<Path, DestinationLock> RESTORATION_DESTINATIONS = new ConcurrentHashMap<>();
     private final Supplier<SmbAddonSettings> settings;
     private final Function<String, String> environment;
     private final StorageFactory storageFactory;
@@ -157,9 +164,41 @@ public final class SmbArchivalWorkflow {
      * record. Extraction retains the existing overlay semantics and never replaces the destination directory.
      */
     public void restoreArchive(Path archive, Path destination, Consumer<String> progress) throws IOException {
+        restoreArchive(archive, destination, progress, message ->
+                System.getLogger(SmbArchivalWorkflow.class.getName()).log(System.Logger.Level.WARNING, message));
+    }
+
+    /** Same as {@link #restoreArchive(Path, Path, Consumer)} with a caller-provided cleanup warning sink. */
+    public void restoreArchive(Path archive, Path destination, Consumer<String> progress,
+                               Consumer<String> cleanupWarning) throws IOException {
         Objects.requireNonNull(archive);
         Objects.requireNonNull(destination);
-        Path normalizedArchive = archive.toAbsolutePath().normalize();
+        Objects.requireNonNull(cleanupWarning);
+        Path normalizedDestination = destination.toAbsolutePath().normalize();
+        DestinationLock destinationLock = RESTORATION_DESTINATIONS.compute(normalizedDestination, (path, current) -> {
+            DestinationLock lock = current == null ? new DestinationLock() : current;
+            lock.references++;
+            return lock;
+        });
+        boolean locked = false;
+        try {
+            destinationLock.lock.lockInterruptibly();
+            locked = true;
+            restoreArchiveLocked(archive.toAbsolutePath().normalize(), normalizedDestination, progress, cleanupWarning);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Restoration was interrupted while waiting for this destination", interrupted);
+        } finally {
+            if (locked) destinationLock.lock.unlock();
+            RESTORATION_DESTINATIONS.computeIfPresent(normalizedDestination, (path, current) -> {
+                if (current != destinationLock) return current;
+                return --current.references == 0 ? null : current;
+            });
+        }
+    }
+
+    private void restoreArchiveLocked(Path normalizedArchive, Path destination, Consumer<String> progress,
+                                      Consumer<String> cleanupWarning) throws IOException {
         Path archiveDirectory = normalizedArchive.getParent();
         if (archiveDirectory == null) throw new IOException("Invalid FTB backup archive path");
         Path stagingRoot = archiveDirectory.resolve(".ftbbackupssmb-restore-staging");
@@ -167,13 +206,18 @@ public final class SmbArchivalWorkflow {
         PreparedRestoreArchive prepared = preparer.prepare(normalizedArchive);
         Throwable extractionFailure = null;
         try {
-            if (prepared.source() == PreparedRestoreArchive.Source.VERIFIED_REMOTE
-                    && pathsOverlap(destination.toAbsolutePath().normalize(), stagingRoot)) {
+            boolean remotePrepared = prepared.source() == PreparedRestoreArchive.Source.VERIFIED_REMOTE;
+            if (remotePrepared && pathsOverlap(destination.toAbsolutePath().normalize(), stagingRoot)) {
                 throw new IOException("Restoration destination overlaps private archive staging");
             }
-            ZipArchives.extract(prepared.archive(), destination, true, ExtractionLimits.defaults(), update -> {
-                if (!update.currentEntry().endsWith("/")) sendProgress(progress, update.currentEntry());
-            });
+            List<Path> protectedArchives = new ArrayList<>();
+            protectedArchives.add(normalizedArchive);
+            protectedArchives.add(prepared.archive());
+            prepared.downloadResult().flatMap(RemoteBackupDownloadResult::remainingTemporaryFile)
+                    .ifPresent(protectedArchives::add);
+            ZipArchives.extractRestorationArchive(prepared.archive(), destination, true, ExtractionLimits.defaults(), update -> {
+                    if (!update.currentEntry().endsWith("/")) sendProgress(progress, update.currentEntry());
+                }, protectedArchives, remotePrepared ? stagingRoot : null);
         } catch (IOException | RuntimeException | Error failure) {
             extractionFailure = failure;
             throw failure;
@@ -184,13 +228,8 @@ public final class SmbArchivalWorkflow {
                 if (extractionFailure != null) {
                     extractionFailure.addSuppressed(cleanupFailure);
                 } else if (prepared.source() == PreparedRestoreArchive.Source.VERIFIED_REMOTE) {
-                    try {
-                        System.getLogger(SmbArchivalWorkflow.class.getName()).log(System.Logger.Level.WARNING,
-                                "Restoration completed, but private verified-archive staging cleanup failed at "
-                                        + prepared.archive().getParent() + ": " + cleanupFailure.getMessage());
-                    } catch (RuntimeException ignored) {
-                        // A logging failure cannot turn a completed restoration into an unsuccessful result.
-                    }
+                    sendLogSafely(cleanupWarning, "Restoration completed, but private verified-archive staging cleanup failed at "
+                            + prepared.archive().getParent() + ": " + cleanupFailure.getMessage());
                 } else {
                     throw cleanupFailure;
                 }
@@ -198,8 +237,16 @@ public final class SmbArchivalWorkflow {
         }
     }
 
-    private static boolean pathsOverlap(Path first, Path second) {
-        return first.startsWith(second) || second.startsWith(first);
+    private static boolean pathsOverlap(Path first, Path second) throws IOException {
+        if (first.startsWith(second) || second.startsWith(first)) return true;
+        return Files.exists(first, LinkOption.NOFOLLOW_LINKS) && Files.exists(second, LinkOption.NOFOLLOW_LINKS)
+                && Files.isSameFile(first, second);
+    }
+
+    private static final class DestinationLock {
+        private final ReentrantLock lock = new ReentrantLock();
+        /** Accessed only from RESTORATION_DESTINATIONS.compute operations for this destination key. */
+        private int references;
     }
 
     private static void notifyFileProgress(Set<String> fileNames, Consumer<String> progress, ArchiveProgress update) {
