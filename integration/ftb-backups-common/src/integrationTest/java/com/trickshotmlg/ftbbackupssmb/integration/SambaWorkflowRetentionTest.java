@@ -1,6 +1,8 @@
 package com.trickshotmlg.ftbbackupssmb.integration;
 
 import com.trickshotmlg.ftbbackupssmb.backup.*;
+import com.trickshotmlg.ftbbackupssmb.archival.ExtractionLimits;
+import com.trickshotmlg.ftbbackupssmb.archival.ZipArchives;
 import com.trickshotmlg.ftbbackupssmb.smb.SmbStorage;
 import com.trickshotmlg.ftbbackupssmb.storage.*;
 import org.junit.jupiter.api.*;
@@ -62,6 +64,48 @@ class SambaWorkflowRetentionTest {
         try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null))) {
             assertTrue(storage.exists(RemotePath.of("delete-backup.zip")));
             assertEquals(1,new BackupOwnershipStore(storage,RemotePath.of(""),"delete-test").list().size());
+        }
+    }
+
+    @Test void missingLocalFtbArchiveCanBePreparedFromManagedSambaAndCleanedUp() throws Exception {
+        String remoteDirectory = "restore-preparation-" + UUID.randomUUID();
+        var settings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE, remoteDirectory, "", USER, "", PASSWORD,
+                5, 20, false, false, VerificationPolicy.SHA256, true, true, "restore-preparation", 5, 0, 0);
+        SmbArchivalWorkflow workflow = new SmbArchivalWorkflow(() -> settings, ignored -> null, SmbStorage::new);
+        Path marker = Files.writeString(temp.resolve("restore-preparation-marker.txt"), "verified-restoration-preparation");
+        Path backups = Files.createDirectories(temp.resolve("restore-preparation-backups"));
+        Path localArchive = backups.resolve("survivor.zip");
+
+        workflow.createArchive(localArchive, Map.of(marker, "world/marker.txt"), 6, null, null);
+        assertFalse(Files.exists(localArchive), "local-after-upload removes the FTB ZIP after managed publication");
+
+        Map<String, String> remoteBefore;
+        List<ManagedBackup> ownershipBefore;
+        try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null))) {
+            remoteBefore = archiveDigests(storage);
+            ownershipBefore = new BackupOwnershipStore(storage, RemotePath.of(""), "restore-preparation").list();
+            assertEquals(1, ownershipBefore.size());
+        }
+
+        Path staging = temp.resolve("restore-preparation-staging");
+        RestoreArchivePreparer preparer = new RestoreArchivePreparer(() -> settings, ignored -> null, SmbStorage::new, staging);
+        Path operationDirectory;
+        try (PreparedRestoreArchive prepared = preparer.prepare(localArchive)) {
+            operationDirectory = prepared.archive().getParent();
+            assertEquals(PreparedRestoreArchive.Source.VERIFIED_REMOTE, prepared.source());
+            RemoteBackupDownloadResult transfer = prepared.downloadResult().orElseThrow();
+            assertEquals(RemoteBackupDownloadResult.Status.DOWNLOADED, transfer.status());
+            assertEquals(ownershipBefore.getFirst().size(), Files.size(prepared.archive()));
+            assertEquals(ownershipBefore.getFirst().sha256(), transfer.actualSha256().orElseThrow());
+            assertEquals(ownershipBefore.getFirst().size(), transfer.transferredBytes().orElseThrow());
+            assertTrue(transfer.zipValidated());
+            assertTrue(ZipArchives.validate(prepared.archive(), ExtractionLimits.defaults()).files() > 0);
+        }
+        assertFalse(Files.exists(operationDirectory), "closing the handle removes its operation-owned archive directory");
+
+        try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null))) {
+            assertEquals(remoteBefore, archiveDigests(storage));
+            assertEquals(ownershipBefore, new BackupOwnershipStore(storage, RemotePath.of(""), "restore-preparation").list());
         }
     }
 
