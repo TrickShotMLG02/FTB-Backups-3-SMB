@@ -7,6 +7,9 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.DockerImageName;
+import java.io.FilterOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.file.*;
 import java.security.MessageDigest;
 import java.time.Duration;
@@ -34,8 +37,13 @@ class SambaBackupIntegrationTest {
     @Test void streamsBackupVerifiesRemoteAndRestoresSourceTree() throws Exception {
         ArchiveManifest manifest=createSource();Path source=manifest.entries().stream().filter(e->e.name().endsWith("binary.bin")).findFirst().orElseThrow().source().getParent().getParent();
         try(SmbStorage storage=storage()) {
-            BackupService service=new BackupService(storage);RemotePath target=RemotePath.of("direct-" + UUID.randomUUID() + ".zip");BackupResult result=service.create(manifest,target,BackupOptions.defaults(),null);
-            assertEquals(VerificationPolicy.SHA256,result.verification());assertTrue(storage.exists(target));assertTrue(storage.list(RemotePath.of("")).stream().noneMatch(item->item.path().toString().startsWith(target.toString() + ".") && item.path().toString().endsWith(".part")));
+            BackupService service=new BackupService(storage);RemotePath target=RemotePath.of("direct-" + UUID.randomUUID() + ".zip");Path sameNamedLocalArchive=temp.resolve(target.segments().get(0));assertFalse(Files.exists(sameNamedLocalArchive));
+            BackupResult result=service.create(manifest,target,BackupOptions.defaults(),null);
+            assertEquals(VerificationPolicy.SHA256,result.verification());assertTrue(storage.exists(target));
+            assertEquals(result.archiveResult().archiveBytes(),storage.metadata(target).orElseThrow().size());
+            assertEquals(result.sha256(),service.sha256(target),"the streamed digest includes the finalized central directory");
+            assertFalse(Files.exists(sameNamedLocalArchive),"direct creation did not create a complete local ZIP");
+            assertTrue(storage.list(RemotePath.of("")).stream().noneMatch(item->item.path().toString().startsWith(target.toString() + ".") && item.path().toString().endsWith(".part")));
             Path restore=temp.resolve("direct-restore");service.restore(target,restore,new RestoreOptions(false,ExtractionLimits.defaults(),temp,result.archiveResult().archiveBytes(),result.sha256()),null);
             assertTreeEquals(source,restore.resolve("world"));
         }
@@ -56,6 +64,22 @@ class SambaBackupIntegrationTest {
             RemotePath target=RemotePath.of("collision.zip");try(var out=storage.openOutput(target)){out.write("existing".getBytes());}
             assertThrows(StorageException.class,()->new BackupService(storage).create(ArchiveManifest.empty(),target,BackupOptions.defaults(),null));
             try(var in=storage.openInput(target)){assertArrayEquals("existing".getBytes(),in.readAllBytes());}
+        }
+    }
+
+    @Test void injectedStreamFailureAgainstSambaDoesNotPublishOrDamageExistingArchive() throws Exception {
+        try(SmbStorage storage=storage()) {
+            RemotePath preserved=RemotePath.of("preserved-backup.zip");
+            byte[] original="existing finalized archive".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            try(var output=storage.openOutput(preserved,false)){output.write(original);}
+
+            RemotePath failed=RemotePath.of("interrupted-stream.zip");
+            FailingWriteStorage failureInjection=new FailingWriteStorage(storage,128*1024);
+            assertThrows(IOException.class,()->new BackupService(failureInjection).create(createSource(),failed,BackupOptions.defaults(),null));
+
+            assertFalse(storage.exists(failed));
+            try(var input=storage.openInput(preserved)){assertArrayEquals(original,input.readAllBytes());}
+            assertTrue(storage.list(RemotePath.of("")).stream().noneMatch(item->item.path().toString().startsWith(failed.toString()+".")&&item.path().toString().endsWith(".part")));
         }
     }
 
@@ -318,4 +342,39 @@ class SambaBackupIntegrationTest {
     private static byte[] hash(byte[] bytes)throws Exception{return MessageDigest.getInstance("SHA-256").digest(bytes);}
     private static String hashHex(byte[] bytes)throws Exception{return java.util.HexFormat.of().formatHex(hash(bytes));}
     private static List<String> localFiles(Path directory)throws Exception {try(var files=Files.list(directory)){return files.map(path->path.getFileName().toString()).sorted().toList();}}
+
+    private static final class FailingWriteStorage implements Storage {
+        private final Storage delegate;
+        private final long failureAfter;
+        FailingWriteStorage(Storage delegate,long failureAfter){this.delegate=delegate;this.failureAfter=failureAfter;}
+        @Override public java.io.InputStream openInput(RemotePath path)throws StorageException{return delegate.openInput(path);}
+        @Override public OutputStream openOutput(RemotePath path)throws StorageException{return openOutput(path,false);}
+        @Override public OutputStream openOutput(RemotePath path,boolean overwrite)throws StorageException {
+            OutputStream output=delegate.openOutput(path,overwrite);
+            if(!path.toString().endsWith(".part"))return output;
+            return new FilterOutputStream(output) {
+                private long written;
+                @Override public void write(int value)throws IOException {
+                    if(written>=failureAfter)throw new IOException("injected remote stream failure");
+                    out.write(value);written++;
+                }
+                @Override public void write(byte[] bytes,int offset,int length)throws IOException {
+                    long allowed=failureAfter-written;
+                    if(length>allowed) {
+                        if(allowed>0){out.write(bytes,offset,(int)allowed);written+=allowed;}
+                        throw new IOException("injected remote stream failure");
+                    }
+                    out.write(bytes,offset,length);written+=length;
+                }
+            };
+        }
+        @Override public boolean exists(RemotePath path)throws StorageException{return delegate.exists(path);}
+        @Override public Optional<FileMetadata> metadata(RemotePath path)throws StorageException{return delegate.metadata(path);}
+        @Override public List<FileMetadata> list(RemotePath path)throws StorageException{return delegate.list(path);}
+        @Override public void createDirectories(RemotePath path)throws StorageException{delegate.createDirectories(path);}
+        @Override public void delete(RemotePath path)throws StorageException{delegate.delete(path);}
+        @Override public void move(RemotePath source,RemotePath target)throws StorageException{delegate.move(source,target);}
+        @Override public void move(RemotePath source,RemotePath target,boolean overwrite)throws StorageException{delegate.move(source,target,overwrite);}
+        @Override public void close()throws StorageException{delegate.close();}
+    }
 }
