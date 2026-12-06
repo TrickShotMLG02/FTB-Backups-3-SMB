@@ -1,6 +1,7 @@
 package com.trickshotmlg.ftbbackupssmb.config;
 
 import com.trickshotmlg.ftbbackupssmb.backup.VerificationPolicy;
+import com.trickshotmlg.ftbbackupssmb.integration.BackupCreationMode;
 import com.trickshotmlg.ftbbackupssmb.integration.SmbAddonSettings;
 import net.neoforged.neoforge.common.ModConfigSpec;
 
@@ -20,6 +21,7 @@ public final class SmbModConfig {
     private static final ModConfigSpec.BooleanValue REQUIRE_SIGNING;
     private static final ModConfigSpec.BooleanValue REQUIRE_ENCRYPTION;
     private static final ModConfigSpec.ConfigValue<String> VERIFICATION;
+    private static final ModConfigSpec.ConfigValue<String> CREATION_MODE;
     private static final ModConfigSpec.BooleanValue DELETE_LOCAL_AFTER_UPLOAD;
     private static final ModConfigSpec.BooleanValue OWNERSHIP_ENABLED;
     private static final ModConfigSpec.ConfigValue<String> OWNERSHIP_OWNER;
@@ -54,6 +56,9 @@ public final class SmbModConfig {
         builder.pop();
 
         builder.push("backup");
+        CREATION_MODE = builder.comment("Backup creation path: LOCAL_FIRST preserves the FTB local ZIP workflow; REMOTE_ONLY streams the ZIP directly to SMB and requires SHA256 plus managed ownership.")
+                .defineInList("creation_mode", BackupCreationMode.LOCAL_FIRST.name(),
+                        java.util.Arrays.stream(BackupCreationMode.values()).map(Enum::name).toList());
         VERIFICATION = builder.comment("Remote verification policy: NONE, SIZE or SHA256.")
                 .defineInList("verification", VerificationPolicy.SHA256.name(),
                 java.util.Arrays.stream(VerificationPolicy.values()).map(Enum::name).toList());
@@ -86,15 +91,21 @@ public final class SmbModConfig {
     /** Captures the current values so a running backup uses one immutable configuration snapshot. */
     public static SmbAddonSettings snapshot() {
         VerificationPolicy verification;
+        BackupCreationMode creationMode;
         try {
             verification = VerificationPolicy.valueOf(VERIFICATION.get());
         } catch (IllegalArgumentException e) {
             throw new IllegalStateException("backup.verification must be NONE, SIZE or SHA256", e);
         }
+        try {
+            creationMode = BackupCreationMode.valueOf(CREATION_MODE.get());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalStateException("backup.creation_mode must be LOCAL_FIRST or REMOTE_ONLY", e);
+        }
         return new SmbAddonSettings(HOST.get(), PORT.get(), SHARE.get(), DIRECTORY.get(), DOMAIN.get(), USERNAME.get(),
                 PASSWORD_ENV.get(), PASSWORD.get(), CONNECT_TIMEOUT.get(), SOCKET_TIMEOUT.get(), REQUIRE_SIGNING.get(),
                 REQUIRE_ENCRYPTION.get(), verification, DELETE_LOCAL_AFTER_UPLOAD.get(), OWNERSHIP_ENABLED.get(),
                 OWNERSHIP_OWNER.get(), RETENTION_ENABLED.get(),
-                RETENTION_OWNER.get(), RETENTION_COUNT.get(), RETENTION_AGE.get(), RETENTION_SIZE.get());
+                RETENTION_OWNER.get(), RETENTION_COUNT.get(), RETENTION_AGE.get(), RETENTION_SIZE.get(), creationMode);
     }
 }

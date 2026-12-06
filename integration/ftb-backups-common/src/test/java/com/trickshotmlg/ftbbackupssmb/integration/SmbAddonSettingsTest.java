@@ -141,6 +141,38 @@ class SmbAddonSettingsTest {
         var settings = valid();
         assertEquals(VerificationPolicy.SHA256, settings.verification());
         assertFalse(withCredentials("", "config-secret").toString().contains("config-secret"));
+        assertEquals(BackupCreationMode.LOCAL_FIRST, settings.creationMode());
+    }
+
+    @Test void remoteOnlyValidationRequiresSha256ManagedOwnershipButNotRetention() {
+        SmbAddonSettings noRetention = remoteOnly(true, "Survival", false, "", VerificationPolicy.SHA256, true, 0);
+        assertEquals("survival", noRetention.validateRemoteOnlyConfiguration());
+        assertNull(noRetention.retentionPolicy());
+        assertEquals(7, noRetention.backupOptions(7).compressionLevel());
+
+        SmbAddonSettings withRetention = remoteOnly(false, "survival", true, "", VerificationPolicy.SHA256, false, 2);
+        assertEquals("survival", withRetention.validateRemoteOnlyConfiguration());
+        assertEquals(2, withRetention.retentionPolicy().maxBackups());
+        assertEquals("legacy-survival", remoteOnly(false, "", true, "legacy-survival", VerificationPolicy.SHA256, false, 2)
+                .validateRemoteOnlyConfiguration(), "retention.owner_id remains the compatibility fallback");
+
+        assertThrows(IllegalStateException.class, () -> remoteOnly(false, "", false, "", VerificationPolicy.SHA256, false, 0)
+                .validateRemoteOnlyConfiguration());
+        assertThrows(IllegalStateException.class, () -> remoteOnly(false, "survival", false, "", VerificationPolicy.SIZE, true, 0)
+                .validateRemoteOnlyConfiguration());
+        assertThrows(IllegalStateException.class, () -> remoteOnly(false, "survival", false, "", VerificationPolicy.NONE, true, 0)
+                .validateRemoteOnlyConfiguration());
+        assertThrows(IllegalStateException.class, () -> remoteOnly(false, "owner-a", false, "owner-b", VerificationPolicy.SHA256, true, 0)
+                .validateRemoteOnlyConfiguration());
+        assertThrows(IllegalArgumentException.class, () -> remoteOnly(false, "survival", true, "", VerificationPolicy.SHA256, false, 0)
+                .validateRemoteOnlyConfiguration());
+    }
+
+    private static SmbAddonSettings remoteOnly(boolean deleteLocal, String owner, boolean retention, String legacyOwner,
+            VerificationPolicy verification, boolean ownershipEnabled, int maxBackups) {
+        return new SmbAddonSettings("host", 445, "share", "", "", "user", "", "pass", 10, 60,
+                true, false, verification, deleteLocal, ownershipEnabled, owner, retention, legacyOwner,
+                maxBackups, 0, 0, BackupCreationMode.REMOTE_ONLY);
     }
 
     private static SmbAddonSettings withCredentials(String environmentName, String directPassword) {

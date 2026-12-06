@@ -68,20 +68,23 @@ public final class SmbArchivalWorkflow {
     }
 
     /**
-     * Creates FTB's local ZIP, then publishes and verifies a remote copy before returning its exact size.
-     * The local archive is retained if remote publication fails or configured ownership registration cannot be
-     * confirmed. Ownership registration is independent from optional retention. Configured local deletion requires
-     * confirmed managed ownership, SHA-256 verification, and current-backup safety.
+     * Creates an archive using the configured creation mode and returns its exact compressed size.
+     * LOCAL_FIRST retains the local archive if publication or required ownership registration cannot be confirmed;
+     * REMOTE_ONLY streams directly to SMB and requires confirmed managed ownership and current-backup integrity.
+     * Ownership registration is independent from optional retention.
      */
     public long createArchive(Path archivePath, java.util.Map<Path, String> manifest, int compressionLevel,
                               Consumer<String> progress, Consumer<String> log) throws Exception {
         SmbAddonSettings operationSettings = Objects.requireNonNull(settings.get(), "settings snapshot");
-        var backupOptions = operationSettings.backupOptions();
         ArchiveManifest archiveManifest = FtbManifestAdapter.adapt(manifest, protectedConfigFile.get());
         if (compressionLevel < 0 || compressionLevel > 9) {
             throw new IllegalArgumentException("FTB compression level must be between 0 and 9");
         }
         Path destination = archivePath.toAbsolutePath().normalize();
+        if (operationSettings.creationMode() == BackupCreationMode.REMOTE_ONLY) {
+            return createRemoteOnlyArchive(operationSettings, destination, archiveManifest, compressionLevel, progress, log);
+        }
+        var backupOptions = operationSettings.backupOptions();
         Path parent = destination.getParent();
         if (parent == null || destination.getFileName() == null) throw new IOException("Invalid FTB archive destination");
         Files.createDirectories(parent);
@@ -224,6 +227,119 @@ public final class SmbArchivalWorkflow {
                 }
             }
         }
+    }
+
+    /** Streams a ZIP to SMB without creating or replacing FTB's assigned local archive path. */
+    private long createRemoteOnlyArchive(SmbAddonSettings operationSettings, Path destination, ArchiveManifest manifest,
+                                        int compressionLevel, Consumer<String> progress, Consumer<String> log)
+            throws IOException {
+        String ownerId = operationSettings.validateRemoteOnlyConfiguration();
+        RetentionPolicy policy = operationSettings.retentionPolicy();
+        if (destination.getParent() == null || destination.getFileName() == null)
+            throw new IOException("Invalid FTB archive destination");
+        requireAssignedArchiveAbsent(destination);
+        SmbConfiguration smbConfiguration = operationSettings.toSmbConfiguration(environment);
+        RemotePath remote = operationSettings.remotePath(destination.getFileName().toString());
+        var backupOptions = operationSettings.backupOptions(compressionLevel);
+        Set<String> fileNames = manifest.entries().stream().map(entry -> entry.name().replace('\\', '/'))
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+
+        if (operationSettings.deleteLocalAfterUpload()) {
+            sendLogSafely(log, "Remote-only mode creates no local ZIP; backup.delete_local_after_upload has no effect");
+        }
+
+        synchronized (BackupNamespaceLock.lockFor(RemotePath.of(""))) {
+            requireAssignedArchiveAbsent(destination);
+            com.trickshotmlg.ftbbackupssmb.backup.BackupResult published;
+            try (Storage storage = storageFactory.open(smbConfiguration)) {
+                published = new BackupService(storage).create(manifest, remote, backupOptions, update -> {
+                    if (update.stage() == com.trickshotmlg.ftbbackupssmb.backup.BackupProgress.Stage.ARCHIVING
+                            && update.archiveProgress() != null) {
+                        notifyFileProgress(fileNames, progress, update.archiveProgress());
+                    }
+                });
+            } catch (Exception failure) {
+                sendLogSafely(log, "Remote-only archive publication or storage closure failed; a remote archive may exist without confirmed publication ("
+                        + safeFailureType(failure) + ")");
+                throw remoteOnlyFailure("archive publication", failure);
+            }
+
+            ManagedBackup managed = new ManagedBackup(ownerId, remote, java.time.Instant.now(),
+                    published.archiveResult().archiveBytes(), published.sha256());
+            try (Storage storage = storageFactory.open(smbConfiguration)) {
+                new BackupOwnershipStore(storage, RemotePath.of(""), ownerId).publish(managed);
+            } catch (Exception failure) {
+                sendLogSafely(log, "Remote archive publication succeeded, but ownership registration failed or is uncertain; the archive may remain without confirmed managed recovery eligibility ("
+                        + safeFailureType(failure) + ")");
+                throw remoteOnlyFailure("ownership registration; the finalized remote archive was preserved", failure);
+            }
+
+            if (policy == null) {
+                try (Storage storage = storageFactory.open(smbConfiguration)) {
+                    verifyCurrentManagedArchive(storage, remote);
+                } catch (Exception failure) {
+                    sendLogSafely(log, "Remote archive and ownership were written, but current managed integrity could not be confirmed ("
+                            + safeFailureType(failure) + ")");
+                    throw remoteOnlyFailure("current managed archive verification", failure);
+                }
+            } else {
+                try (Storage storage = storageFactory.open(smbConfiguration)) {
+                    RetentionResult retained = new RetentionService(storage).execute(RemotePath.of(""), policy, managed, java.time.Instant.now());
+                    sendLogSafely(log, "Remote retention completed: deleted " + retained.deleted().size() + " backup(s), reclaimed "
+                            + retained.reclaimedBytes() + " bytes"
+                            + (retained.limitsSatisfied() ? "" : "; limits remain unmet while protected backups are retained"));
+                    if (!retained.metadataCleanupFailures().isEmpty()) {
+                        sendLogSafely(log, "Remote-only backup is verified and managed, but older retention metadata cleanup had "
+                                + retained.metadataCleanupFailures().size() + " failure(s)");
+                    }
+                } catch (CurrentBackupIntegrityException failure) {
+                    sendLogSafely(log, "Remote-only backup ownership exists, but current archive integrity failed; callback success was withheld ("
+                            + safeFailureType(failure) + ")");
+                    throw remoteOnlyFailure("current archive integrity verification", failure);
+                } catch (RetentionExecutionException failure) {
+                    if (hasSuppressedFailure(failure)) {
+                        sendLogSafely(log, "Remote-only retention failed on an older candidate and storage cleanup was uncertain; callback success was withheld ("
+                                + safeFailureType(failure) + ")");
+                        throw remoteOnlyFailure("retention cleanup with uncertain storage closure", failure);
+                    }
+                    // RetentionExecutionException is raised only after the current registered archive passed its integrity checks.
+                    sendLogSafely(log, "Remote-only backup is verified and managed; retention failed on an older backup ("
+                            + safeFailureType(failure) + ")");
+                } catch (Exception failure) {
+                    sendLogSafely(log, "Remote-only backup is published and managed, but retention or storage closure is uncertain; callback success was withheld ("
+                            + safeFailureType(failure) + ")");
+                    throw remoteOnlyFailure("retention or storage closure", failure);
+                }
+            }
+
+            try {
+                requireAssignedArchiveAbsent(destination);
+            } catch (IOException appeared) {
+                sendLogSafely(log, "Remote-only backup is managed remotely, but an object appeared at FTB's assigned local archive path; callback success was withheld");
+                throw appeared;
+            }
+            sendLogSafely(log, "Created verified managed remote-only backup " + remote + " (" + published.archiveResult().archiveBytes() + " bytes)");
+            return published.archiveResult().archiveBytes();
+        }
+    }
+
+    private static void requireAssignedArchiveAbsent(Path destination) throws IOException {
+        try {
+            Files.readAttributes(destination, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            throw new FileAlreadyExistsException("FTB-assigned local archive path is occupied: " + destination.getFileName());
+        } catch (java.nio.file.NoSuchFileException absent) {
+            // Only a confirmed missing object is acceptable; access and provider errors propagate.
+        }
+    }
+
+    private static IOException remoteOnlyFailure(String stage, Exception failure) {
+        return new IOException("Remote-only backup failed during " + stage + " (" + safeFailureType(failure) + ")");
+    }
+
+    private static String safeFailureType(Exception failure) {
+        return failure instanceof StorageException storageFailure
+                ? "storage " + storageFailure.kind().name().toLowerCase(java.util.Locale.ROOT)
+                : failure.getClass().getSimpleName();
     }
 
     /**

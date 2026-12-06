@@ -17,6 +17,7 @@ class SmbModConfigTest {
         assertEquals(60, defaultValue("connection.socket_timeout_seconds"));
         assertEquals(true, defaultValue("connection.require_signing"));
         assertEquals(false, defaultValue("connection.require_encryption"));
+        assertEquals("LOCAL_FIRST", defaultValue("backup.creation_mode"));
         assertEquals(VerificationPolicy.SHA256.name(), defaultValue("backup.verification"));
         assertEquals(false, defaultValue("backup.delete_local_after_upload"));
         assertEquals(false, defaultValue("ownership.enabled"));
@@ -26,6 +27,13 @@ class SmbModConfigTest {
         assertEquals(20, defaultValue("retention.max_backups"));
         assertEquals(0, defaultValue("retention.max_age_days"));
         assertEquals(0L, defaultValue("retention.max_total_size_gib"));
+    }
+
+    @Test void exposesOnlySupportedBackupCreationModes() {
+        var creationMode = configValue("backup.creation_mode");
+        assertTrue(creationMode.getSpec().test("LOCAL_FIRST"));
+        assertTrue(creationMode.getSpec().test("REMOTE_ONLY"));
+        assertFalse(creationMode.getSpec().test("STREAMING"));
     }
 
     @Test void zeroDisablesIntegerRetentionLimitsAndNegativeValuesAreRejected() {

@@ -28,14 +28,15 @@ public record SmbAddonSettings(
         boolean deleteLocalAfterUpload,
         boolean ownershipRegistrationEnabled, String ownershipOwnerId,
         boolean retentionEnabled, String retentionOwnerId, int retentionMaxBackups,
-        int retentionMaxAgeDays, long retentionMaxTotalSizeGib) {
+        int retentionMaxAgeDays, long retentionMaxTotalSizeGib,
+        BackupCreationMode creationMode) {
 
     public SmbAddonSettings(String host, int port, String share, String directory, String domain, String username,
             String passwordEnvironmentVariable, String password, int connectTimeoutSeconds, int socketTimeoutSeconds,
             boolean requireSigning, boolean requireEncryption, VerificationPolicy verification, boolean deleteLocalAfterUpload) {
         this(host, port, share, directory, domain, username, passwordEnvironmentVariable, password, connectTimeoutSeconds,
                 socketTimeoutSeconds, requireSigning, requireEncryption, verification, deleteLocalAfterUpload,
-                false, "", false, "", 20, 0, 0);
+                false, "", false, "", 20, 0, 0, BackupCreationMode.LOCAL_FIRST);
     }
 
     /** Compatibility constructor for callers using the v0.3.x retention-only settings shape. */
@@ -46,7 +47,20 @@ public record SmbAddonSettings(
             int retentionMaxAgeDays, long retentionMaxTotalSizeGib) {
         this(host, port, share, directory, domain, username, passwordEnvironmentVariable, password, connectTimeoutSeconds,
                 socketTimeoutSeconds, requireSigning, requireEncryption, verification, deleteLocalAfterUpload,
-                false, "", retentionEnabled, retentionOwnerId, retentionMaxBackups, retentionMaxAgeDays, retentionMaxTotalSizeGib);
+                false, "", retentionEnabled, retentionOwnerId, retentionMaxBackups, retentionMaxAgeDays, retentionMaxTotalSizeGib,
+                BackupCreationMode.LOCAL_FIRST);
+    }
+
+    /** Compatibility constructor for callers using independent ownership without an explicit creation mode. */
+    public SmbAddonSettings(String host, int port, String share, String directory, String domain, String username,
+            String passwordEnvironmentVariable, String password, int connectTimeoutSeconds, int socketTimeoutSeconds,
+            boolean requireSigning, boolean requireEncryption, VerificationPolicy verification, boolean deleteLocalAfterUpload,
+            boolean ownershipRegistrationEnabled, String ownershipOwnerId, boolean retentionEnabled, String retentionOwnerId,
+            int retentionMaxBackups, int retentionMaxAgeDays, long retentionMaxTotalSizeGib) {
+        this(host, port, share, directory, domain, username, passwordEnvironmentVariable, password, connectTimeoutSeconds,
+                socketTimeoutSeconds, requireSigning, requireEncryption, verification, deleteLocalAfterUpload,
+                ownershipRegistrationEnabled, ownershipOwnerId, retentionEnabled, retentionOwnerId, retentionMaxBackups,
+                retentionMaxAgeDays, retentionMaxTotalSizeGib, BackupCreationMode.LOCAL_FIRST);
     }
 
     public SmbAddonSettings {
@@ -60,6 +74,7 @@ public record SmbAddonSettings(
         Objects.requireNonNull(verification);
         Objects.requireNonNull(ownershipOwnerId);
         Objects.requireNonNull(retentionOwnerId);
+        Objects.requireNonNull(creationMode);
         if (port < 1 || port > 65535) throw new IllegalArgumentException("SMB port must be between 1 and 65535");
         if (connectTimeoutSeconds < 1 || socketTimeoutSeconds < 1) throw new IllegalArgumentException("SMB timeouts must be positive");
     }
@@ -100,6 +115,19 @@ public record SmbAddonSettings(
 
     public BackupOptions backupOptions() {
         return new BackupOptions(6, verification, ExtractionLimits.defaults());
+    }
+
+    public BackupOptions backupOptions(int compressionLevel) {
+        return new BackupOptions(compressionLevel, verification, ExtractionLimits.defaults());
+    }
+
+    /** Validates all mode-specific requirements before remote staging or publication can begin. */
+    public String validateRemoteOnlyConfiguration() {
+        if (creationMode != BackupCreationMode.REMOTE_ONLY)
+            throw new IllegalStateException("backup.creation_mode must be REMOTE_ONLY for this operation");
+        String ownerId = validatedEffectiveOwnerId();
+        retentionPolicy();
+        return ownerId;
     }
 
     /** True when either independent ownership registration or legacy retention requires managed records. */
@@ -170,6 +198,7 @@ public record SmbAddonSettings(
     public String toString() {
         return "SmbAddonSettings[host=" + host + ", port=" + port + ", share=" + share + ", directory=" + directory
                 + ", username=" + username + ", passwordEnvironmentVariable=" + passwordEnvironmentVariable
-                + ", password=<redacted>, credentials=<redacted>, deleteLocalAfterUpload=" + deleteLocalAfterUpload + "]";
+                + ", password=<redacted>, credentials=<redacted>, deleteLocalAfterUpload=" + deleteLocalAfterUpload
+                + ", creationMode=" + creationMode + "]";
     }
 }

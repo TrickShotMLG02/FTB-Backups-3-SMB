@@ -54,6 +54,253 @@ class SmbArchivalWorkflowTest {
     }
 
     @Test
+    void remoteOnlyStreamsVerifiedManagedZipWithoutCreatingAssignedLocalArchive() throws Exception {
+        Path world = Files.createDirectories(temp.resolve("remote-only-source/world"));
+        Path level = Files.writeString(world.resolve("level.dat"), "remote-only-level");
+        Path extra = Files.writeString(temp.resolve("remote-only-extra.txt"), "preserve extra archive files");
+        Path assignedLocal = temp.resolve("ftb-backups/remote-only.zip");
+        LocalStorage storage = openLocalStorage(temp.resolve("remote-only-storage"));
+        SmbAddonSettings settings = remoteOnlySettings(false, 0, true);
+        List<String> progress = new ArrayList<>(), logs = new ArrayList<>();
+        SmbArchivalWorkflow workflow = workflow(() -> settings, key -> "test-password", config -> storage);
+
+        long returnedSize = workflow.createArchive(assignedLocal,
+                new MapBuilder().add(level, "world/level.dat").add(extra, "extra/data.txt").values(), 3, progress::add, logs::add);
+
+        assertFalse(Files.exists(assignedLocal), "remote-only mode must not create a local ZIP");
+        assertEquals(List.of("world/level.dat", "extra/data.txt"), progress);
+        Path remote = storage.file("remote-only.zip");
+        assertEquals(Files.size(remote), returnedSize);
+        assertEquals(2, ZipArchives.validate(remote, com.trickshotmlg.ftbbackupssmb.archival.ExtractionLimits.defaults()).files());
+        var record = new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage, RemotePath.of(""), "remote-owner")
+                .read(RemotePath.of("remote-only.zip")).orElseThrow();
+        assertEquals(returnedSize, record.size());
+        assertEquals(new com.trickshotmlg.ftbbackupssmb.backup.BackupService(storage).sha256(RemotePath.of("remote-only.zip")), record.sha256());
+        assertEquals(3, storage.closeCalls, "publication, ownership, and current managed verification use separately closed handles");
+        assertTrue(storage.files().stream().noneMatch(name -> name.endsWith(".part")));
+        assertTrue(logs.stream().anyMatch(line -> line.contains("delete_local_after_upload has no effect")));
+    }
+
+    @Test
+    void remoteOnlyRetentionIsOptionalAndPrunesOnlyWhenEnabled() throws Exception {
+        LocalStorage storage = openLocalStorage(temp.resolve("remote-only-retention"));
+        SmbAddonSettings settings = remoteOnlySettings(true, 1, false);
+        SmbArchivalWorkflow workflow = workflow(() -> settings, key -> "test-password", config -> storage);
+        Path one = temp.resolve("ftb-one/one.zip"), two = temp.resolve("ftb-two/two.zip");
+        Path sourceOne = Files.writeString(temp.resolve("remote-retention-one.txt"), "first remote backup");
+        Path sourceTwo = Files.writeString(temp.resolve("remote-retention-two.txt"), "second remote backup");
+
+        workflow.createArchive(one, new MapBuilder().add(sourceOne, "world/data.txt").values(), 4, null, null);
+        workflow.createArchive(two, new MapBuilder().add(sourceTwo, "world/data.txt").values(), 4, null, null);
+
+        assertFalse(Files.exists(one));
+        assertFalse(Files.exists(two));
+        assertFalse(storage.exists(RemotePath.of("one.zip")));
+        assertTrue(storage.exists(RemotePath.of("two.zip")));
+        var records = new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage, RemotePath.of(""), "remote-owner");
+        assertTrue(records.read(RemotePath.of("one.zip")).isEmpty());
+        assertTrue(records.read(RemotePath.of("two.zip")).isPresent());
+    }
+
+    @Test
+    void remoteOnlyRejectsLocalObjectsAndInvalidConfigurationBeforeOpeningStorage() throws Exception {
+        LocalStorage storage = openLocalStorage(temp.resolve("remote-only-validation"));
+        SmbArchivalWorkflow shouldNotOpen = workflow(() -> remoteOnlySettings(false, 0, true), key -> "password",
+                config -> { throw new AssertionError("invalid or occupied paths must fail before SMB access"); });
+        Path source = Files.writeString(temp.resolve("remote-only-validation-source.txt"), "source");
+        Path existing = temp.resolve("existing/backup.zip");
+        Files.createDirectories(existing.getParent());
+        Files.writeString(existing, "pre-existing local archive");
+        assertThrows(java.nio.file.FileAlreadyExistsException.class, () -> shouldNotOpen.createArchive(existing,
+                new MapBuilder().add(source, "data.txt").values(), 5, null, null));
+        assertEquals("pre-existing local archive", Files.readString(existing));
+
+        Path occupiedDirectory = temp.resolve("occupied-directory/backup.zip");
+        Files.createDirectories(occupiedDirectory);
+        assertThrows(java.nio.file.FileAlreadyExistsException.class, () -> shouldNotOpen.createArchive(occupiedDirectory,
+                new MapBuilder().add(source, "data.txt").values(), 5, null, null));
+        assertTrue(Files.isDirectory(occupiedDirectory));
+
+        Path dangling = temp.resolve("dangling/backup.zip");
+        Files.createDirectories(dangling.getParent());
+        try {
+            Files.createSymbolicLink(dangling, temp.resolve("missing-target.zip"));
+            assertThrows(java.nio.file.FileAlreadyExistsException.class, () -> shouldNotOpen.createArchive(dangling,
+                    new MapBuilder().add(source, "data.txt").values(), 5, null, null));
+        } catch (UnsupportedOperationException | SecurityException | IOException unavailable) {
+            // This Windows/filesystem may not permit creating symbolic links in an unprivileged test process.
+        }
+
+        SmbAddonSettings badVerification = remoteOnlySettings(false, 0, true, VerificationPolicy.SIZE);
+        SmbArchivalWorkflow invalid = workflow(() -> badVerification, key -> "password",
+                config -> { throw new AssertionError("invalid remote-only verification must fail before SMB access"); });
+        assertThrows(IllegalStateException.class, () -> invalid.createArchive(temp.resolve("no-remote.zip"),
+                new MapBuilder().add(source, "data.txt").values(), 5, null, null));
+
+        SmbAddonSettings noCredentials = new SmbAddonSettings("server", 445, "share", "backups", "", "backup", "", "",
+                5, 15, false, false, VerificationPolicy.SHA256, false, true, "remote-owner", false, "", 0, 0, 0,
+                BackupCreationMode.REMOTE_ONLY);
+        SmbArchivalWorkflow missingCredentials = workflow(() -> noCredentials, key -> null,
+                config -> { throw new AssertionError("missing credentials must fail before storage access"); });
+        assertThrows(IllegalStateException.class, () -> missingCredentials.createArchive(temp.resolve("missing-credentials.zip"),
+                new MapBuilder().add(source, "data.txt").values(), 5, null, null));
+        assertFalse(Files.exists(temp.resolve("missing-credentials.zip")));
+        assertTrue(storage.files().isEmpty());
+    }
+
+    @Test
+    void remoteOnlyOwnershipFailureKeepsFinalRemoteArchiveAndNeverReturnsNominalSize() throws Exception {
+        LocalStorage storage = openLocalStorage(temp.resolve("remote-only-owner-failure"));
+        storage.failOwnershipRegistration = true;
+        List<String> logs = new ArrayList<>();
+        SmbArchivalWorkflow workflow = workflow(() -> remoteOnlySettings(false, 0, false), key -> "test-password", config -> storage);
+        Path source = Files.writeString(temp.resolve("remote-owner-failure.txt"), "published before ownership failure");
+        Path assignedLocal = temp.resolve("ftb-local/owner-failure.zip");
+
+        IOException failure = assertThrows(IOException.class, () -> workflow.createArchive(assignedLocal,
+                new MapBuilder().add(source, "world/marker.txt").values(), 5, null, logs::add));
+
+        assertFalse(Files.exists(assignedLocal));
+        assertTrue(storage.exists(RemotePath.of("owner-failure.zip")), "finalized remote archive is preserved");
+        assertTrue(new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage, RemotePath.of(""), "remote-owner")
+                .read(RemotePath.of("owner-failure.zip")).isEmpty());
+        assertTrue(failure.getMessage().contains("ownership registration"));
+        assertTrue(logs.stream().anyMatch(line -> line.contains("may remain without confirmed managed recovery eligibility")));
+        assertFalse(String.join("\n", logs).contains("test-password"));
+    }
+
+    @Test
+    void remoteOnlyPublicationCloseFailureWithholdsSuccessAndDoesNotRegisterOwnership() throws Exception {
+        LocalStorage storage = openLocalStorage(temp.resolve("remote-only-publication-close"));
+        storage.failCloseOnCall = 1;
+        SmbArchivalWorkflow workflow = workflow(() -> remoteOnlySettings(false, 0, false), key -> "test-password", config -> storage);
+        Path source = Files.writeString(temp.resolve("remote-close-source.txt"), "publication close is required");
+        Path assignedLocal = temp.resolve("ftb-local/close-failure.zip");
+
+        IOException failure = assertThrows(IOException.class, () -> workflow.createArchive(assignedLocal,
+                new MapBuilder().add(source, "world/data.txt").values(), 5, null, null));
+
+        assertTrue(failure.getMessage().contains("archive publication"));
+        assertFalse(Files.exists(assignedLocal));
+        assertTrue(storage.exists(RemotePath.of("close-failure.zip")), "a finalized archive may remain after storage closure uncertainty");
+        assertTrue(new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage, RemotePath.of(""), "remote-owner")
+                .read(RemotePath.of("close-failure.zip")).isEmpty());
+    }
+
+    @Test
+    void remoteOnlyOwnershipCloseFailureWithholdsSuccessAndPreservesUncertainRecord() throws Exception {
+        LocalStorage storage = openLocalStorage(temp.resolve("remote-only-owner-close"));
+        storage.failCloseOnCall = 2;
+        SmbArchivalWorkflow workflow = workflow(() -> remoteOnlySettings(false, 0, false), key -> "test-password", config -> storage);
+        Path source = Files.writeString(temp.resolve("remote-owner-close-source.txt"), "owner close uncertain");
+        Path assignedLocal = temp.resolve("ftb-local/owner-close.zip");
+
+        assertThrows(IOException.class, () -> workflow.createArchive(assignedLocal,
+                new MapBuilder().add(source, "world/data.txt").values(), 5, null, null));
+
+        assertFalse(Files.exists(assignedLocal));
+        assertTrue(storage.exists(RemotePath.of("owner-close.zip")));
+        assertTrue(new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage, RemotePath.of(""), "remote-owner")
+                .read(RemotePath.of("owner-close.zip")).isPresent(), "a record moved before close failure is preserved");
+    }
+
+    @Test
+    void remoteOnlyCurrentIntegrityFailureWithholdsSuccessAfterOwnershipRegistration() throws Exception {
+        LocalStorage storage = openLocalStorage(temp.resolve("remote-only-current-corruption"));
+        storage.afterOwnershipMove = () -> {
+            try {
+                Path archive = storage.file("current-corruption.zip");
+                byte[] bytes = Files.readAllBytes(archive); bytes[bytes.length - 1] ^= 1; Files.write(archive, bytes);
+            } catch (IOException failure) { throw new RuntimeException(failure); }
+        };
+        SmbArchivalWorkflow workflow = workflow(() -> remoteOnlySettings(false, 0, false), key -> "test-password", config -> storage);
+        Path source = Files.writeString(temp.resolve("remote-current-corruption-source.txt"), "digest must remain valid");
+        Path assignedLocal = temp.resolve("ftb-local/current-corruption.zip");
+
+        assertThrows(IOException.class, () -> workflow.createArchive(assignedLocal,
+                new MapBuilder().add(source, "world/data.txt").values(), 5, null, null));
+
+        assertFalse(Files.exists(assignedLocal));
+        assertTrue(storage.exists(RemotePath.of("current-corruption.zip")));
+        assertTrue(new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage, RemotePath.of(""), "remote-owner")
+                .read(RemotePath.of("current-corruption.zip")).isPresent());
+    }
+
+    @Test
+    void remoteOnlyOlderRetentionFailureMaySucceedButUncertainStorageClosureFails() throws Exception {
+        LocalStorage olderFailureStorage = openLocalStorage(temp.resolve("remote-only-older-retention-failure"));
+        SmbAddonSettings retention = remoteOnlySettings(true, 1, false);
+        SmbArchivalWorkflow workflow = workflow(() -> retention, key -> "test-password", config -> olderFailureStorage);
+        Path firstSource = Files.writeString(temp.resolve("retention-old-first.txt"), "older candidate");
+        Path secondSource = Files.writeString(temp.resolve("retention-old-second.txt"), "current backup");
+        Path first = temp.resolve("local-first/older.zip"), second = temp.resolve("local-second/current.zip");
+        workflow.createArchive(first, new MapBuilder().add(firstSource, "data.txt").values(), 5, null, null);
+        olderFailureStorage.failDeleteName = "older.zip";
+        List<String> warning = new ArrayList<>();
+        long returned = workflow.createArchive(second, new MapBuilder().add(secondSource, "data.txt").values(), 5, null, warning::add);
+        assertTrue(returned > 0);
+        assertTrue(olderFailureStorage.exists(RemotePath.of("older.zip")));
+        assertTrue(olderFailureStorage.exists(RemotePath.of("current.zip")));
+        assertTrue(warning.stream().anyMatch(line -> line.contains("retention failed on an older backup")));
+
+        LocalStorage uncertain = openLocalStorage(temp.resolve("remote-only-retention-close-failure"));
+        SmbArchivalWorkflow uncertainWorkflow = workflow(() -> retention, key -> "test-password", config -> uncertain);
+        Path oldSource = Files.writeString(temp.resolve("retention-uncertain-old.txt"), "old remains");
+        Path currentSource = Files.writeString(temp.resolve("retention-uncertain-current.txt"), "new current");
+        uncertainWorkflow.createArchive(temp.resolve("uncertain-local/old.zip"), new MapBuilder().add(oldSource, "data.txt").values(), 5, null, null);
+        uncertain.failDeleteName = "old.zip";
+        uncertain.failCloseOnCall = 6;
+        Path currentLocal = temp.resolve("uncertain-local/new.zip");
+        assertThrows(IOException.class, () -> uncertainWorkflow.createArchive(currentLocal,
+                new MapBuilder().add(currentSource, "data.txt").values(), 5, null, null));
+        assertFalse(Files.exists(currentLocal));
+        assertTrue(uncertain.exists(RemotePath.of("new.zip")));
+        assertTrue(uncertain.exists(RemotePath.of("old.zip")));
+    }
+
+    @Test
+    void remoteOnlySourceFailureAndRemoteCollisionDoNotReturnSuccessOrReplaceExistingArchive() throws Exception {
+        LocalStorage storage = openLocalStorage(temp.resolve("remote-only-source-and-collision"));
+        Path existing = storage.file("occupied.zip"); Files.writeString(existing, "pre-existing remote bytes");
+        SmbArchivalWorkflow workflow = workflow(() -> remoteOnlySettings(false, 0, false), key -> "test-password", config -> storage);
+        Path source = Files.writeString(temp.resolve("remote-only-collision-source.txt"), "new source");
+        Path assignedLocal = temp.resolve("ftb-local/occupied.zip");
+        IOException collision = assertThrows(IOException.class, () -> workflow.createArchive(assignedLocal,
+                new MapBuilder().add(source, "data.txt").values(), 5, null, null));
+        assertFalse(collision.getMessage().contains("test-password"));
+        assertArrayEquals("pre-existing remote bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8), Files.readAllBytes(existing));
+        assertFalse(Files.exists(assignedLocal));
+
+        Path missing = temp.resolve("source-does-not-exist");
+        Path anotherLocal = temp.resolve("ftb-local/source-failure.zip");
+        assertThrows(IOException.class, () -> workflow.createArchive(anotherLocal,
+                new MapBuilder().add(missing, "data.txt").values(), 5, null, null));
+        assertFalse(storage.exists(RemotePath.of("source-failure.zip")));
+        assertFalse(Files.exists(anotherLocal));
+        assertTrue(storage.files().stream().noneMatch(name -> name.endsWith(".part")));
+    }
+
+    @Test
+    void remoteOnlyFailsIfLocalArchiveAppearsDuringPublicationAndPreservesBothObjects() throws Exception {
+        LocalStorage storage = openLocalStorage(temp.resolve("remote-only-local-race"));
+        Path assignedLocal = temp.resolve("ftb-local/raced.zip");
+        storage.afterMove = () -> {
+            try { Files.createDirectories(assignedLocal.getParent()); Files.writeString(assignedLocal, "external object"); }
+            catch (IOException failure) { throw new RuntimeException(failure); }
+        };
+        SmbArchivalWorkflow workflow = workflow(() -> remoteOnlySettings(false, 0, false), key -> "test-password", config -> storage);
+        Path source = Files.writeString(temp.resolve("local-race-source.txt"), "remote archive remains");
+
+        assertThrows(java.nio.file.FileAlreadyExistsException.class, () -> workflow.createArchive(assignedLocal,
+                new MapBuilder().add(source, "world/data.txt").values(), 5, null, null));
+
+        assertEquals("external object", Files.readString(assignedLocal));
+        assertTrue(storage.exists(RemotePath.of("raced.zip")));
+        assertTrue(new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage, RemotePath.of(""), "remote-owner")
+                .read(RemotePath.of("raced.zip")).isPresent());
+    }
+
+    @Test
     void retentionWorkflowRegistersAndPrunesAfterSuccessfulRemotePublication() throws Exception {
         LocalStorage storage = new LocalStorage(temp.resolve("retention-remote"));
         SmbArchivalWorkflow workflow = workflow(() -> retentionSettings(), key -> "test-password", config -> storage);
@@ -833,6 +1080,17 @@ class SmbArchivalWorkflowTest {
         return new SmbAddonSettings("server", 445, "share", "backups", "", "backup", "TEST_PASSWORD", "",
                 5, 15, false, false, VerificationPolicy.SHA256, deleteLocal, true, owner,
                 retentionEnabled, legacyOwner, maxBackups, 0, 0);
+    }
+
+    private static SmbAddonSettings remoteOnlySettings(boolean retentionEnabled, int maxBackups, boolean deleteLocal) {
+        return remoteOnlySettings(retentionEnabled, maxBackups, deleteLocal, VerificationPolicy.SHA256);
+    }
+
+    private static SmbAddonSettings remoteOnlySettings(boolean retentionEnabled, int maxBackups, boolean deleteLocal,
+            VerificationPolicy verification) {
+        return new SmbAddonSettings("server", 445, "share", "backups", "", "backup", "TEST_PASSWORD", "",
+                5, 15, false, false, verification, deleteLocal, true, "remote-owner", retentionEnabled, "",
+                maxBackups, 0, 0, BackupCreationMode.REMOTE_ONLY);
     }
 
     private static Path createZip(String contents, Path archive) throws IOException {
