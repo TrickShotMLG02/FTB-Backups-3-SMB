@@ -15,6 +15,7 @@ import java.nio.file.*;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -67,6 +68,71 @@ class SambaWorkflowRetentionTest {
             assertTrue(storage.exists(RemotePath.of("delete-backup.zip")));
             assertEquals(1,new BackupOwnershipStore(storage,RemotePath.of(""),"delete-test").list().size());
         }
+    }
+
+    @Test void ownershipRegistrationFailureAfterSambaPublicationPreservesLocalAndRemoteArchives() throws Exception {
+        String remoteDirectory = "ownership-failure-" + UUID.randomUUID();
+        var settings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE, remoteDirectory, "", USER, "", PASSWORD,
+                5, 20, false, false, VerificationPolicy.SHA256, false, true, "ownership-failure", 10, 0, 0);
+        Path local = Files.createDirectories(temp.resolve("ownership-failure-local"));
+        Path olderSource = Files.writeString(temp.resolve("ownership-failure-older.txt"), "unrelated existing managed backup");
+        SmbArchivalWorkflow seed = new SmbArchivalWorkflow(() -> settings, ignored -> null, SmbStorage::new);
+        Path olderArchive = local.resolve("older.zip");
+        seed.createArchive(olderArchive, Map.of(olderSource, "world/data.txt"), 6, null, null);
+        Map<String, String> unrelatedBefore;
+        ManagedBackup unrelatedRecord;
+        try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null))) {
+            unrelatedBefore = archiveDigests(storage);
+            unrelatedRecord = new BackupOwnershipStore(storage, RemotePath.of(""), "ownership-failure").read(RemotePath.of("older.zip")).orElseThrow();
+        }
+
+        AtomicInteger connections = new AtomicInteger();
+        List<String> logs = new ArrayList<>();
+        SmbArchivalWorkflow.StorageFactory failingOwnershipFactory = configuration -> {
+            Storage storage = new SmbStorage(configuration);
+            return connections.incrementAndGet() == 2 ? failOwnershipRecordWrites(storage) : storage;
+        };
+        SmbAddonSettings deleting = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE, remoteDirectory, "", USER, "", PASSWORD,
+                5, 20, false, false, VerificationPolicy.SHA256, true, true, "ownership-failure", 10, 0, 0);
+        SmbArchivalWorkflow workflow = new SmbArchivalWorkflow(() -> deleting, ignored -> null, failingOwnershipFactory);
+        Path source = Files.writeString(temp.resolve("ownership-failure-current.txt"), "new published current backup");
+        Path archive = local.resolve("current.zip");
+
+        long reportedSize = workflow.createArchive(archive, Map.of(source, "world/data.txt"), 6, null, logs::add);
+
+        assertTrue(Files.isRegularFile(archive), "local fallback remains when the remote owner record cannot be written");
+        assertTrue(Files.size(archive) > 0);
+        assertTrue(logs.stream().anyMatch(line -> line.contains("ownership registration failed")));
+        assertFalse(String.join("\n", logs).contains(PASSWORD));
+        try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null))) {
+            assertTrue(storage.exists(RemotePath.of("current.zip")), "finalized SMB backup is not deleted on metadata failure");
+            assertEquals(reportedSize, storage.metadata(RemotePath.of("current.zip")).orElseThrow().size());
+            var ownership = new BackupOwnershipStore(storage, RemotePath.of(""), "ownership-failure");
+            assertTrue(ownership.read(RemotePath.of("current.zip")).isEmpty(), "no misleading ownership record exists");
+            assertEquals(unrelatedRecord, ownership.read(RemotePath.of("older.zip")).orElseThrow());
+            assertEquals(unrelatedBefore.get("older.zip"), archiveDigests(storage).get("older.zip"),
+                    "preexisting remote archives remain unchanged while the new current archive is published");
+        }
+    }
+
+    private static Storage failOwnershipRecordWrites(Storage delegate) {
+        return new Storage() {
+            @Override public InputStream openInput(RemotePath path) throws StorageException { return delegate.openInput(path); }
+            @Override public OutputStream openOutput(RemotePath path) throws StorageException { return openOutput(path, false); }
+            @Override public OutputStream openOutput(RemotePath path, boolean overwrite) throws StorageException {
+                if (path.toString().contains(".ftbbackupssmb"))
+                    throw new StorageException(StorageException.Kind.PERMISSION_DENIED, "controlled owner metadata write failure", null);
+                return delegate.openOutput(path, overwrite);
+            }
+            @Override public boolean exists(RemotePath path) throws StorageException { return delegate.exists(path); }
+            @Override public Optional<FileMetadata> metadata(RemotePath path) throws StorageException { return delegate.metadata(path); }
+            @Override public List<FileMetadata> list(RemotePath directory) throws StorageException { return delegate.list(directory); }
+            @Override public void createDirectories(RemotePath directory) throws StorageException { delegate.createDirectories(directory); }
+            @Override public void delete(RemotePath path) throws StorageException { delegate.delete(path); }
+            @Override public void move(RemotePath source, RemotePath target) throws StorageException { delegate.move(source, target); }
+            @Override public void move(RemotePath source, RemotePath target, boolean overwrite) throws StorageException { delegate.move(source, target, overwrite); }
+            @Override public void close() throws StorageException { delegate.close(); }
+        };
     }
 
     @Test void missingLocalFtbArchiveCanBePreparedFromManagedSambaAndCleanedUp() throws Exception {

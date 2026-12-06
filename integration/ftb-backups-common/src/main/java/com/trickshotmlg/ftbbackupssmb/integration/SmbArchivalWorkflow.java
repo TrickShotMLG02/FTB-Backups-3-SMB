@@ -13,6 +13,7 @@ import com.trickshotmlg.ftbbackupssmb.backup.ManagedBackup;
 import com.trickshotmlg.ftbbackupssmb.backup.RetentionService;
 import com.trickshotmlg.ftbbackupssmb.backup.RetentionResult;
 import com.trickshotmlg.ftbbackupssmb.backup.RetentionPolicy;
+import com.trickshotmlg.ftbbackupssmb.backup.RetentionExecutionException;
 import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupDownloadResult;
 import com.trickshotmlg.ftbbackupssmb.smb.SmbConfiguration;
 import com.trickshotmlg.ftbbackupssmb.storage.RemotePath;
@@ -63,8 +64,9 @@ public final class SmbArchivalWorkflow {
 
     /**
      * Creates FTB's local ZIP, then publishes and verifies a remote copy before returning its exact size.
-     * The local archive is retained if remote publication fails. Optional local deletion happens only after
-     * the storage instance closes successfully and only when this operation can identify its own archive.
+     * The local archive is retained if remote publication fails or configured ownership registration cannot be
+     * confirmed. When retention is intentionally disabled, ownership remains unregistered for compatibility.
+     * Optional local deletion happens only after storage closes successfully and this operation can identify its archive.
      */
     public long createArchive(Path archivePath, java.util.Map<Path, String> manifest, int compressionLevel,
                               Consumer<String> progress, Consumer<String> log) throws Exception {
@@ -114,27 +116,58 @@ public final class SmbArchivalWorkflow {
                 }
                 if (operationSettings.deleteLocalAfterUpload() && localIdentity != null) localIdentity = localIdentity.withRemoteDigest(published.sha256());
                 sendLogSafely(log, "Published verified SMB backup " + remote);
-                boolean currentArchiveUnverified = false;
+                boolean ownershipRequired = operationSettings.retentionEnabled();
+                boolean ownershipConfirmed = !ownershipRequired; // Retention-disabled installs intentionally do not register ownership.
+                boolean currentArchiveSafeToClean = true;
                 RetentionPolicy policy = null;
-                try { policy = operationSettings.retentionPolicy(); }
-                catch (RuntimeException invalid) { sendLogSafely(log, "Remote retention configuration is invalid; retention was not run: " + invalid.getMessage()); }
+                if (ownershipRequired) {
+                    try {
+                        policy = operationSettings.retentionPolicy();
+                    } catch (RuntimeException invalid) {
+                        sendLogSafely(log, "Remote ownership registration was not attempted because its configuration is invalid ("
+                                + invalid.getClass().getSimpleName() + ")");
+                    }
+                }
                 if (policy != null) {
                     ManagedBackup managed = new ManagedBackup(policy.ownerId(), remote, java.time.Instant.now(),
                             published.archiveResult().archiveBytes(), published.sha256());
-                    try (Storage storage = storageFactory.open(smbConfiguration)) {
-                        BackupOwnershipStore ownership = new BackupOwnershipStore(storage, RemotePath.of(""), policy.ownerId());
-                        ownership.publish(managed);
-                        RetentionResult retained = new RetentionService(storage).execute(RemotePath.of(""), policy, managed, java.time.Instant.now());
-                        sendLogSafely(log, "Remote retention completed: deleted " + retained.deleted().size() + " backup(s), reclaimed " + retained.reclaimedBytes() + " bytes"
-                                + (retained.limitsSatisfied() ? "" : "; limits remain unmet while protected backups are retained"));
-                    } catch (Exception retentionFailure) {
-                        currentArchiveUnverified = retentionFailure instanceof CurrentBackupIntegrityException;
-                        sendLogSafely(log, "Remote backup succeeded, but retention did not complete: " + retentionFailure.getClass().getSimpleName());
+                    try {
+                        try (Storage storage = storageFactory.open(smbConfiguration)) {
+                            new BackupOwnershipStore(storage, RemotePath.of(""), policy.ownerId()).publish(managed);
+                        }
+                        ownershipConfirmed = true;
+                        sendLogSafely(log, "Registered ownership metadata for remote backup " + remote);
+                    } catch (Exception registrationFailure) {
+                        sendLogSafely(log, "Remote archive publication succeeded, but ownership registration failed or could not be confirmed ("
+                                + registrationFailure.getClass().getSimpleName() + ")");
+                    }
+
+                    if (ownershipConfirmed) {
+                        try (Storage storage = storageFactory.open(smbConfiguration)) {
+                            RetentionResult retained = new RetentionService(storage).execute(RemotePath.of(""), policy, managed, java.time.Instant.now());
+                            sendLogSafely(log, "Remote retention completed: deleted " + retained.deleted().size() + " backup(s), reclaimed " + retained.reclaimedBytes() + " bytes"
+                                    + (retained.limitsSatisfied() ? "" : "; limits remain unmet while protected backups are retained"));
+                        } catch (CurrentBackupIntegrityException currentFailure) {
+                            currentArchiveSafeToClean = false;
+                            sendLogSafely(log, "Remote archive ownership was registered, but current archive integrity could not be confirmed; retention did not complete ("
+                                    + currentFailure.getClass().getSimpleName() + ")");
+                        } catch (RetentionExecutionException olderBackupFailure) {
+                            // Retention throws this only after checking that the current archive is correctly registered and intact.
+                            // The failed cleanup is limited to an older candidate; the newly published backup remains usable.
+                            sendLogSafely(log, "Current remote backup remains registered and verified, but retention failed on an older backup ("
+                                    + olderBackupFailure.getClass().getSimpleName() + ")");
+                        } catch (Exception retentionFailure) {
+                            currentArchiveSafeToClean = false;
+                            sendLogSafely(log, "Ownership was registered, but retention did not complete and current backup safety could not be reconfirmed ("
+                                    + retentionFailure.getClass().getSimpleName() + ")");
+                        }
                     }
                 }
                 if (operationSettings.deleteLocalAfterUpload()) {
-                    if (currentArchiveUnverified) {
-                        sendLogSafely(log, "Kept local archive because the newly published remote archive could not be verified: " + destination.getFileName());
+                    if (!ownershipConfirmed) {
+                        sendLogSafely(log, "Kept local archive because remote ownership registration was not confirmed: " + destination.getFileName());
+                    } else if (!currentArchiveSafeToClean) {
+                        sendLogSafely(log, "Kept local archive because current remote backup integrity or ownership could not be reconfirmed: " + destination.getFileName());
                     } else {
                         String cleanupIssue = deleteOwnedArchive(destination, localIdentity);
                         if (cleanupIssue != null) sendLogSafely(log, "Remote backup succeeded, but local archive cleanup did not: " + cleanupIssue);
