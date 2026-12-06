@@ -8,8 +8,8 @@ Install the matching NeoForge, FTB Backups 3, FTB Library and Architectury depen
 
 | Minecraft | Java | NeoForge | FTB Backups 3 | FTB Library | Notes |
 | --- | ---: | --- | --- | --- | --- |
-| 1.21.1 | 21 | 21.1.172 | 21.1.5 | 2101.1.31 | Verified |
-| 1.21.11 | 21 | 21.11.48 | 21.11.0 | 2111.1.0 | Experimental; tested FTB releases are beta |
+| 1.21.1 | 21 | 21.1.172 | 21.1.5 | 2101.1.31 | Verified; Architectury 13.0.6 |
+| 1.21.11 | 21 | 21.11.48 | 21.11.0 | 2111.1.0 | Experimental; beta FTB dependencies; Architectury 19.0.1 |
 | 26.1.2 | 25 | 26.1.2.130 | 26.1.2.3 | 26.1.2.12 | Verified |
 
 These are the tested versions; other patch versions are not implied to be compatible. Architectury is required by the tested 1.21.x installations.
@@ -101,9 +101,75 @@ Downloads are saved to the server-relative `ftbbackupssmb/downloads/` directory.
 
 Keep `ftbbackupssmb/downloads/` and its temporary staging files outside custom FTB backup inputs, including `extra_files`; otherwise a custom manifest can include downloaded archives in later backups. The default FTB inputs were checked on all three supported targets and exclude this directory.
 
-For manual recovery, stop the affected server or world, preserve the current destination data, then download the intended remote ZIP. When an ownership record is available under `.ftbbackupssmb/<owner_id>/`, compare the downloaded size and SHA-256 digest with it (`sha256sum` on Linux/macOS or `Get-FileHash -Algorithm SHA256 <file>` in PowerShell). Extract the ZIP safely into a separate offline directory, inspect its contents and copy the required world/server files into the offline destination. Verify the restored files before starting the server or world.
+### Native FTB restoration
 
-FTB's graphical restoration screen uses its local backup index; an arbitrary manually downloaded ZIP is not automatically discovered there. The GUI can use a ZIP only when an existing valid index entry refers to its local path. Do not fabricate index metadata. Graphical restoration and successful startup of a restored world have not been runtime-verified. Deleting a local ZIP can leave an index entry pointing to an absent file.
+When an indexed local archive is missing, FTBBackupsSMB can retrieve its exact filename through FTB's existing singleplayer restoration workflow. The FTB backup-index entry must already exist, and the configured remote namespace must contain that exact archive with valid, unambiguous managed ownership metadata. The addon verifies recorded size and SHA-256 and validates the ZIP before extraction; it closes remote storage before extraction and cleans its temporary archive afterward. Existing valid local archives continue to work without SMB access. A corrupt or inaccessible local archive does not trigger remote fallback. Retention need not remain enabled when valid ownership metadata already exists.
+
+The client performing graphical restoration needs its own compatible SMB configuration and credentials. NeoForge COMMON configuration is not synchronized from the dedicated server. Actual world recovery was verified by invoking each packaged archival adapter; the graphical FTB restoration screen itself was not directly runtime-tested.
+
+This uses FTB's existing overlay extraction: archive files may overwrite destination files, files absent from the archive remain, and a failed extraction can leave partial changes. It is not transactional and provides no automatic rollback. Preserve important world data before restoration. Exact-name lookup cannot prove historical identity with the original FTB index record; avoid reusing archive filenames for unrelated backups. Changing the remote namespace can invalidate assumptions about indexed backups. Unmanaged archives are not automatically adopted. External filesystem changes can race local safety checks. Dedicated-server startup restoration and live world replacement are not supported.
+
+### Standalone recovery distribution
+
+The release includes `ftbbackupssmb-recovery-0.3.0.zip`, a separate Java 21+ application. It does not require Minecraft, NeoForge or FTB Backups 3. Extract the entire ZIP and preserve its `bin/` and `lib/` layout; do not put it in `mods/`. Run the generated launcher from a working directory containing `config/ftbbackupssmb.toml`, or select another configuration with `--config <path>`. The default path is relative to the process working directory.
+
+Windows examples:
+
+```powershell
+.\bin\ftbbackupssmb-recovery.bat --version
+.\bin\ftbbackupssmb-recovery.bat --config "D:\Minecraft Server\config\ftbbackupssmb.toml" list
+.\bin\ftbbackupssmb-recovery.bat --config "D:\Minecraft Server\config\ftbbackupssmb.toml" info "nightly backup.zip"
+.\bin\ftbbackupssmb-recovery.bat --config "D:\Minecraft Server\config\ftbbackupssmb.toml" verify "nightly backup.zip"
+.\bin\ftbbackupssmb-recovery.bat --config "D:\Minecraft Server\config\ftbbackupssmb.toml" prepare "nightly backup.zip" --output-parent "D:\Offline Recovery"
+```
+
+Linux examples:
+
+```sh
+./bin/ftbbackupssmb-recovery --version
+./bin/ftbbackupssmb-recovery --config "/srv/minecraft/config/ftbbackupssmb.toml" list
+./bin/ftbbackupssmb-recovery --config "/srv/minecraft/config/ftbbackupssmb.toml" info "nightly backup.zip"
+./bin/ftbbackupssmb-recovery --config "/srv/minecraft/config/ftbbackupssmb.toml" verify "nightly backup.zip"
+./bin/ftbbackupssmb-recovery --config "/srv/minecraft/config/ftbbackupssmb.toml" prepare "nightly backup.zip" --output-parent "/srv/offline recovery"
+```
+
+The application reuses addon configuration. A non-empty value from the configured `password_env` variable takes precedence over the direct `password`; an unset or empty environment value falls back to the configured password. Never pass passwords as command-line arguments.
+
+`list` shows fresh inventory; matching recorded size does not establish SHA-256 integrity. `info` inspects metadata without hashing. Unmanaged archives may be inspected but cannot be verified or prepared as managed recoveries. `verify` checks streamed size and SHA-256 against valid managed ownership; it does not establish ZIP validity or restorability. `prepare` performs verified retrieval, ZIP validation and secure extraction.
+
+Exit codes: `0` success; `2` argument/configuration; `3` credentials/authentication; `4` storage/inventory; `5` selection/ownership; `6` integrity/ZIP validation; `7` local preparation/extraction; `8` cleanup failure.
+
+### Prepared recovery and manual offline activation
+
+Preparation creates a new unique directory under the existing output parent:
+
+```text
+<output-parent>/
+    <unique-recovery-directory>/
+        contents/
+        recovery-manifest.json
+        READY
+```
+
+Choose a trusted, existing output parent outside the server directory and backup inputs. The utility does not overwrite existing recovery directories or modify existing server files. It extracts all supported archive entries and relative paths, including custom extra files; utility metadata remains outside `contents/`. The temporary downloaded ZIP is removed after successful preparation. The v2 manifest records source and preparation metadata and structural inspection results.
+
+`READY` means application-level preparation completed. It is not a power-loss durability guarantee, proof of authenticity after external changes, proof of world loadability or identity, authorization to replace a world, or proof that the server is stopped. Treat a directory without `READY` as incomplete. Recovered archive contents themselves may include sensitive files.
+
+Structural candidates are directories containing a regular `level.dat`, reported relative to `contents/`; symbolic links are not followed and Minecraft NBT is not parsed. Inspection is limited to 250,000 filesystem entries and reports at most 32 candidates. Results can be incomplete. Multiple or absent candidates do not fail preparation. Additional contents are summarized by bounded top-level entries, not exhaustively classified. Structural detection does not prove Minecraft can load the world.
+
+For manual activation:
+
+1. Prepare the intended managed archive and confirm `READY`.
+2. Inspect the manifest and complete extracted contents; identify the intended world directory rather than assuming it is named `world`.
+3. Check the server's configured `level-name` and stop Minecraft completely. Prevent watchdogs, services, containers and scheduled tasks from restarting it.
+4. Preserve the existing world in a separate, nonconflicting location.
+5. Copy the intended recovered world directory into the expected world location. Do not overlay it onto the old world.
+6. Review additional recovered files individually. Do not automatically replace server configuration.
+7. Start Minecraft and verify world contents and server behavior. Keep the previous world until recovery is confirmed.
+
+Activation is manual and is not performed by the utility. If copying or startup fails, keep both copies, stop the server, inspect the failure, and restore the preserved prior world only through a deliberate offline file operation. These filesystem operations are not transactional or crash-safe and have no automatic rollback.
+
+FTB's graphical restoration screen uses its local backup index; an arbitrary manually downloaded ZIP is not automatically discovered there. The GUI can use a ZIP only when an existing valid index entry refers to its local path. Do not fabricate index metadata. The graphical restoration screen itself has not been runtime-verified. Packaged adapter recovery and successful startup of restored worlds have been verified on all three supported targets. Deleting a local ZIP can leave an index entry pointing to an absent file.
 
 ## Remote retention and operational limits
 
