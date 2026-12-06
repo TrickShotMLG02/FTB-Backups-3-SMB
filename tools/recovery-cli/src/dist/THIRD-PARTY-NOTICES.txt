@@ -27,3 +27,7 @@ TomlJ 2.2.0 (org.tomlj:tomlj)
 TomlJ is licensed under Apache-2.0. See licenses/Apache-2.0.txt. Its JAR includes a relocated ANTLR 4 runtime;
 the ANTLR runtime is licensed under BSD-3-Clause. See licenses/ANTLR-4-BSD-3-Clause.txt.
 https://github.com/tomlj/tomlj
+
+Gson 2.12.1 (com.google.code.gson:gson)
+Licensed under Apache-2.0. See licenses/Apache-2.0.txt.
+https://github.com/google/gson

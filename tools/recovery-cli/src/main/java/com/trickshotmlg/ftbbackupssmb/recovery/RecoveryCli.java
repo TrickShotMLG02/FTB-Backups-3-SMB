@@ -16,6 +16,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -67,8 +68,10 @@ public final class RecoveryCli {
         List<String> command = parsed.positionalArguments();
         if (command.isEmpty()) return argumentFailure("No command was specified.");
         String operation = command.getFirst();
-        if (!operation.equals("list") && !operation.equals("info") && !operation.equals("verify"))
+        if (!operation.equals("list") && !operation.equals("info") && !operation.equals("verify")
+                && !operation.equals("prepare"))
             return argumentFailure("Unknown command: " + safe(operation, 128));
+        if (operation.equals("prepare")) return prepare(parsed, command);
         if ((operation.equals("list") && command.size() != 1)
                 || (!operation.equals("list") && command.size() != 2))
             return argumentFailure("Invalid arguments for '" + operation + "'.");
@@ -89,6 +92,55 @@ public final class RecoveryCli {
         if (operation.equals("list")) return list(administration);
         if (operation.equals("info")) return info(administration, filename);
         return verify(administration, filename);
+    }
+
+    private int prepare(RecoveryArguments parsed, List<String> command) {
+        if (command.size() < 2) return argumentFailure("The prepare command requires an archive filename.");
+        String archive = command.get(1);
+        if (!validArchiveFilename(archive))
+            return argumentFailure("Archive must be an exact safe ZIP filename (paths and temporary uploads are not accepted).");
+        long outputOptions = command.stream().filter("--output-parent"::equals).count();
+        if (outputOptions > 1) return argumentFailure("--output-parent may be specified only once.");
+        if (outputOptions == 0) return argumentFailure("prepare requires --output-parent <path>.");
+        if (command.size() != 4 || !command.get(2).equals("--output-parent"))
+            return argumentFailure("Expected: prepare <archive> --output-parent <path>.");
+
+        Path outputParent;
+        try {
+            Path requested = Path.of(command.get(3));
+            outputParent = (requested.isAbsolute() ? requested : workingDirectory.resolve(requested)).toAbsolutePath().normalize();
+        } catch (RuntimeException invalidPath) {
+            return argumentFailure("The output parent path is invalid.");
+        }
+
+        RecoveryConfigurationLoader.LoadedConfiguration loaded;
+        try { loaded = configurationLoader.load(parsed.configPath()); }
+        catch (RecoveryConfigurationLoader.ConfigurationException invalid) {
+            err.println("Configuration error: " + safe(invalid.getMessage(), 512));
+            return RecoveryExitCode.ARGUMENTS_OR_CONFIGURATION.value();
+        }
+        Supplier<SmbAddonSettings> snapshot = loaded::settings;
+        RecoveryPreparationService service = new RecoveryPreparationService(
+                staging -> new RemoteBackupAdministration(snapshot, environment, storageFactory, staging), version);
+        Path defaultConfig = workingDirectory.resolve("config").resolve("ftbbackupssmb.toml").normalize();
+        Optional<Path> knownServerRoot = loaded.path().equals(defaultConfig) ? Optional.of(workingDirectory) : Optional.empty();
+        try {
+            RecoveryPreparationService.PreparedRecovery prepared = service.prepare(archive, outputParent, knownServerRoot);
+            out.println("Recovery preparation completed successfully.");
+            out.println("Source archive: " + safe(prepared.archiveFilename(), 200));
+            out.println("Verified archive bytes: " + prepared.verifiedArchiveBytes());
+            out.println("Verified SHA-256: " + prepared.verifiedSha256());
+            out.println("Recovery directory: " + safe(prepared.recoveryDirectory().toString(), 512));
+            out.println("Extracted contents: " + safe(prepared.contentsDirectory().toString(), 512));
+            out.println("Completion marker: READY (application-level preparation complete)");
+            out.println("No world activation was performed. Inspect the complete contents and stop Minecraft before any manual activation.");
+            out.println("Keep recovery output outside Minecraft server and backup inputs; no existing installation files were changed.");
+            return RecoveryExitCode.SUCCESS.value();
+        } catch (RecoveryPreparationService.PreparationException failure) {
+            err.println("Preparation error: " + safe(failure.getMessage(), 512));
+            failure.cleanupWarning().ifPresent(warning -> err.println("Cleanup warning: " + safe(warning, 512)));
+            return failure.cleanupWarning().isPresent() ? RecoveryExitCode.CLEANUP_FAILURE.value() : failure.exitCode().value();
+        }
     }
 
     private int list(RemoteBackupAdministration administration) {
@@ -184,7 +236,7 @@ public final class RecoveryCli {
                 return operationExit(result, verification.storageFailure().filter(kind -> kind == com.trickshotmlg.ftbbackupssmb.storage.StorageException.Kind.AUTHENTICATION_FAILED)
                         .isPresent() ? RecoveryExitCode.CREDENTIALS_OR_AUTHENTICATION.value() : RecoveryExitCode.STORAGE_FAILURE.value());
             if (verification.status() == RemoteBackupVerificationResult.Status.INVALID_SELECTION)
-                return operationExit(result, RecoveryExitCode.ARGUMENTS_OR_CONFIGURATION.value());
+                return operationExit(result, RecoveryExitCode.SELECTION_OR_OWNERSHIP_FAILURE.value());
             return operationExit(result, RecoveryExitCode.SELECTION_OR_OWNERSHIP_FAILURE.value());
         }
         return operationExit(result, exit);
@@ -248,12 +300,15 @@ public final class RecoveryCli {
         out.println("  list                  List remote ZIP archives and ownership consistency.");
         out.println("  info <archive>        Inspect one exact remote archive without hashing it.");
         out.println("  verify <archive>      Stream and compare a managed archive's size and SHA-256.");
+        out.println("  prepare <archive> --output-parent <path>");
+        out.println("                        Verify and extract a managed archive into a new isolated directory.");
         out.println("  --help, -h            Show this help.");
         out.println("  --version             Show the application version.");
         out.println("  --config <path>       Select an addon's config/ftbbackupssmb.toml file.");
         out.println();
         out.println("Quote archive filenames containing spaces. Verification checks bytes against the recorded ownership metadata;");
         out.println("it does not validate ZIP contents or establish authenticity.");
+        out.println("prepare does not activate or modify a Minecraft world; choose an output parent outside server and backup inputs.");
     }
 
     private int argumentFailure(String message) {

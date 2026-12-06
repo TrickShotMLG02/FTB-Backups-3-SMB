@@ -39,6 +39,7 @@ class RecoveryCliTest {
         assertTrue(output.stdout.contains("list"));
         assertTrue(output.stdout.contains("info <archive>"));
         assertTrue(output.stdout.contains("verify <archive>"));
+        assertTrue(output.stdout.contains("prepare <archive> --output-parent <path>"));
         assertFalse(output.stdout.contains("download"));
         Path missing = temp.resolve("does-not-exist.toml");
         assertEquals(0, run("--config", missing.toString(), "--help").code);
@@ -56,13 +57,23 @@ class RecoveryCliTest {
         assertEquals(List.of("list"), parsed.positionalArguments());
     }
 
-    @Test void validatesCommandArityOptionsAndPortableArchiveNamesBeforeConfigAccess() {
+    @Test void validatesCommandArityOptionsAndPortableArchiveNamesBeforeConfigAccess() throws Exception {
         assertEquals(2, run("list", "extra").code);
         assertEquals(2, run("info").code);
         assertEquals(2, run("verify", "a.zip", "extra").code);
         assertEquals(2, run("info", "../a.zip").code);
         assertEquals(2, run("verify", "a.zip.part").code);
         assertEquals(2, run("info", "folder\\a.zip").code);
+        assertEquals(2, run("prepare").code);
+        assertEquals(2, run("prepare", "safe.zip").code);
+        assertEquals(2, run("prepare", "safe.zip", "--output-parent").code);
+        assertEquals(2, run("prepare", "safe.zip", "--output-parent", "first", "--output-parent", "second").code);
+        assertEquals(2, run("prepare", "../unsafe.zip", "--output-parent", "out").code);
+        assertEquals(2, run("prepare", "safe.zip", "--output-parent", "out", "extra").code);
+        RecoveryArguments prepared = RecoveryArguments.parse(new String[]{"--config", "config with spaces.toml",
+                "prepare", "survival world.zip", "--output-parent", "recovery output"}, temp);
+        assertEquals(List.of("prepare", "survival world.zip", "--output-parent", "recovery output"), prepared.positionalArguments());
+        assertEquals(temp.resolve("config with spaces.toml"), prepared.configPath());
         assertEquals(2, run("--unknown").code);
         assertEquals(2, run("--config").code);
         assertEquals(2, run("--config", "first", "--config", "second", "list").code);
@@ -206,6 +217,13 @@ class RecoveryCliTest {
         assertFalse(verified.stderr.contains("injected-env-password"));
     }
 
+    @Test void prepareRejectsMissingOutputDirectoryBeforeOpeningStorage() throws Exception {
+        CliHarness noStorage = cli(ignored -> { fail("invalid output parent must be rejected before SMB access"); return null; });
+        int code = execute(noStorage, "--config", writeConfig().toString(), "prepare", "safe.zip",
+                "--output-parent", temp.resolve("does not exist").toString()).code;
+        assertEquals(7, code);
+    }
+
     private CliOutput run(String... args) { return execute(cli(ignored -> new InMemoryStorage()), args); }
 
     private CliOutput runWith(InMemoryStorage storage, String... args) throws Exception {
@@ -261,14 +279,14 @@ class RecoveryCliTest {
     private record CliHarness(ByteArrayOutputStream stdout, ByteArrayOutputStream stderr, RecoveryCli delegate) { }
 
     /** Small deterministic storage fixture for the shared service; each command still receives and closes a handle. */
-    private static final class InMemoryStorage implements Storage {
+    static final class InMemoryStorage implements Storage {
         private final Map<String, byte[]> files = new HashMap<>();
         private final List<String> directories = new ArrayList<>(List.of(""));
         private boolean closed;
-        private boolean closeFailure;
+        boolean closeFailure;
         private StorageException.Kind listFailure;
 
-        private InMemoryStorage() { }
+        InMemoryStorage() { }
         private InMemoryStorage(Map<String, byte[]> files, List<String> directories, boolean closeFailure, StorageException.Kind listFailure) {
             this.files.putAll(files);
             this.directories.clear(); this.directories.addAll(directories);

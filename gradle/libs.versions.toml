@@ -8,6 +8,7 @@ asn-one = "0.6.0"
 testcontainers = "1.21.4"
 slf4j = "2.0.18"
 tomlj = "2.2.0"
+gson = "2.12.1"
 
 [plugins]
 neoforge-moddev = { id = "net.neoforged.moddev", version.ref = "neoforge-moddev" }
@@ -24,3 +25,4 @@ testcontainers = { module = "org.testcontainers:testcontainers", version.ref = "
 testcontainers-junit = { module = "org.testcontainers:junit-jupiter", version.ref = "testcontainers" }
 slf4j-simple = { module = "org.slf4j:slf4j-simple", version.ref = "slf4j" }
 tomlj = { module = "org.tomlj:tomlj", version.ref = "tomlj" }
+gson = { module = "com.google.code.gson:gson", version.ref = "gson" }

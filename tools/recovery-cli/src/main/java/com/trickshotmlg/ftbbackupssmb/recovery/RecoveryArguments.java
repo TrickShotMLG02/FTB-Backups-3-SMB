@@ -47,6 +47,14 @@ record RecoveryArguments(boolean help, boolean version, Path configPath, boolean
                     config = (path.isAbsolute() ? path : cwd.resolve(path)).toAbsolutePath().normalize();
                     configSpecified = true;
                 }
+                case "--output-parent" -> {
+                    if (i + 1 >= arguments.length || arguments[i + 1].startsWith("--"))
+                        throw new ArgumentException("--output-parent requires a path");
+                    positional.add(argument);
+                    String outputPath = arguments[++i];
+                    if (outputPath.isBlank()) throw new ArgumentException("--output-parent requires a nonempty path");
+                    positional.add(outputPath);
+                }
                 default -> {
                     if (argument.startsWith("-")) throw new ArgumentException("Unknown option: " + safe(argument));
                     positional.add(argument);

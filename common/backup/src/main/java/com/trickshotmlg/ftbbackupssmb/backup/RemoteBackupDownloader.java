@@ -1,5 +1,6 @@
 package com.trickshotmlg.ftbbackupssmb.backup;
 
+import com.trickshotmlg.ftbbackupssmb.archival.ArchiveResult;
 import com.trickshotmlg.ftbbackupssmb.archival.ExtractionLimits;
 import com.trickshotmlg.ftbbackupssmb.archival.ZipArchives;
 import com.trickshotmlg.ftbbackupssmb.storage.*;
@@ -116,8 +117,9 @@ public final class RemoteBackupDownloader {
 
         if (failedResult != null) return cleanupFailure(failedResult, temporary);
 
+        ArchiveResult zipValidation;
         try {
-            ZipArchives.validate(temporary, ExtractionLimits.defaults());
+            zipValidation = ZipArchives.validate(temporary, ExtractionLimits.defaults());
         } catch (IOException | RuntimeException invalidZip) {
             return cleanupFailure(failure(validated.path(), validated.ownership(), RemoteBackupDownloadResult.Status.ZIP_INVALID,
                     "Downloaded bytes match the ownership record but ZIP validation failed: " + invalidZip.getMessage(), Optional.empty(),
@@ -153,7 +155,8 @@ public final class RemoteBackupDownloader {
                 OptionalLong.of(validated.ownership().size()), OptionalLong.of(copied.bytesRead()),
                 Optional.of(validated.ownership().sha256()), Optional.of(copied.sha256()), Optional.of(finalPath),
                 RemoteBackupDownloadResult.Status.DOWNLOADED, true, true, remainingTemporary,
-                clock.instant(), cleanupWarning, Optional.empty());
+                clock.instant(), cleanupWarning, Optional.empty(), Optional.of(validated.ownership().completedAt()),
+                OptionalLong.of(zipValidation.uncompressedBytes()));
     }
 
     private RemoteBackupDownloadResult transferFailure(RemoteBackupSelectionValidator.Selection selection,

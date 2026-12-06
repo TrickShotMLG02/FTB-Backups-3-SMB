@@ -41,6 +41,9 @@ class RemoteBackupDownloaderTest {
         assertEquals((long) zip.length, result.transferredBytes().getAsLong());
         assertEquals(result.expectedSha256(), result.actualSha256());
         assertEquals(digest(zip), result.actualSha256().orElseThrow());
+        assertEquals(Optional.of(Instant.parse("2026-05-01T00:00:00Z")), result.recordedCompletedAt());
+        assertTrue(result.validatedUncompressedBytes().isPresent());
+        assertEquals((long) "marker-from-selected-backup".length(), result.validatedUncompressedBytes().getAsLong());
         assertEquals(CHECKED_AT, result.completedAt());
         assertEquals(1, storage.archiveReads, "download must consume one complete SMB archive stream");
         assertEquals(0, storage.mutations);

@@ -54,9 +54,10 @@ class RecoveryCliSambaIntegrationTest {
                 "", USER, "", PASSWORD, 5, 15, false, false, VerificationPolicy.SHA256,
                 false, true, "recovery-cli", 5, 0, 0);
         Path marker = Files.writeString(temp.resolve("marker.txt"), "recovery-cli-samba-marker");
+        Path extra = Files.writeString(temp.resolve("extra.txt"), "recovery-cli-custom-extra-marker");
         Path archive = temp.resolve("managed survivor.zip");
         new SmbArchivalWorkflow(() -> settings, ignored -> null, SmbStorage::new)
-                .createArchive(archive, Map.of(marker, "world/marker.txt"), 6, null, null);
+                .createArchive(archive, Map.of(marker, "world/marker.txt", extra, "custom/mod-config.txt"), 6, null, null);
         byte[] original;
         byte[] unmanagedFixture = zip("unmanaged marker");
         List<ManagedBackup> ownershipBefore;
@@ -93,6 +94,32 @@ class RecoveryCliSambaIntegrationTest {
         assertTrue(verified.stdout.contains("Verification: verified"));
         assertTrue(verified.stdout.contains("Actual SHA-256: " + ownershipBefore.getFirst().sha256()));
 
+        Path outputParent = Files.createDirectory(temp.resolve("recovery output with spaces"));
+        Path preexisting = Files.createDirectory(outputParent.resolve("existing-recovery"));
+        Files.writeString(preexisting.resolve("keep.txt"), "preserve existing recovery");
+        Path simulatedServerFile = Files.writeString(temp.resolve("server.properties"), "level-name=world\n");
+        String serverPropertiesBefore = Files.readString(simulatedServerFile);
+        CliOutput prepared = run(launcher, temp, "--config", config.toString(), "prepare", "managed survivor.zip",
+                "--output-parent", outputParent.toString());
+        assertEquals(0, prepared.code, prepared.stdout + prepared.stderr);
+        assertTrue(prepared.stdout.contains("No world activation was performed"));
+        assertTrue(prepared.stdout.contains("Verified archive bytes: " + ownershipBefore.getFirst().size()));
+        assertTrue(prepared.stdout.contains("Verified SHA-256: " + ownershipBefore.getFirst().sha256()));
+        Path recoveryDirectory;
+        try (var children = Files.list(outputParent)) {
+            recoveryDirectory = children.filter(path -> path.getFileName().toString().startsWith("ftbbackupssmb-recovery-"))
+                    .findFirst().orElseThrow();
+        }
+        assertTrue(Files.isRegularFile(recoveryDirectory.resolve("READY")));
+        assertTrue(Files.readString(recoveryDirectory.resolve("recovery-manifest.json")).contains("managed survivor.zip"));
+        assertEquals("recovery-cli-samba-marker", Files.readString(recoveryDirectory.resolve("contents/world/marker.txt")));
+        assertEquals("recovery-cli-custom-extra-marker", Files.readString(recoveryDirectory.resolve("contents/custom/mod-config.txt")));
+        assertEquals("preserve existing recovery", Files.readString(preexisting.resolve("keep.txt")));
+        assertEquals(serverPropertiesBefore, Files.readString(simulatedServerFile));
+        try (var staged = Files.walk(outputParent)) {
+            assertFalse(staged.anyMatch(path -> path.getFileName().toString().startsWith(".ftbbackupssmb-prepare-")));
+        }
+
         CliOutput unmanagedVerify = run(launcher, temp, "--config", config.toString(), "verify", "unmanaged fixture.zip");
         assertEquals(5, unmanagedVerify.code);
         assertTrue(unmanagedVerify.stdout.contains("unmanaged"));
@@ -107,6 +134,14 @@ class RecoveryCliSambaIntegrationTest {
         CliOutput mismatch = run(launcher, temp, "--config", config.toString(), "verify", "managed survivor.zip");
         assertEquals(6, mismatch.code);
         assertTrue(mismatch.stdout.contains("SHA-256 digest mismatch"));
+        CliOutput failedPrepare = run(launcher, temp, "--config", config.toString(), "prepare", "managed survivor.zip",
+                "--output-parent", outputParent.toString());
+        assertEquals(6, failedPrepare.code, failedPrepare.stdout + failedPrepare.stderr);
+        assertTrue(failedPrepare.stderr.contains("SHA-256"));
+        assertEquals("recovery-cli-samba-marker", Files.readString(recoveryDirectory.resolve("contents/world/marker.txt")));
+        try (var children = Files.list(outputParent)) {
+            assertEquals(2, children.count(), "failed preparation must not leave a recovery or staging directory");
+        }
 
         try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null));
              OutputStream output = storage.openOutput(RemotePath.of(archive.getFileName().toString()), true)) {
@@ -114,6 +149,9 @@ class RecoveryCliSambaIntegrationTest {
         }
         CliOutput recovered = run(launcher, temp, "--config", config.toString(), "verify", "managed survivor.zip");
         assertEquals(0, recovered.code, recovered.stderr);
+        CliOutput preparedAgain = run(launcher, temp, "--config", config.toString(), "prepare", "managed survivor.zip",
+                "--output-parent", outputParent.toString());
+        assertEquals(0, preparedAgain.code, preparedAgain.stdout + preparedAgain.stderr);
 
         CliOutput missing = run(launcher, temp, "--config", config.toString(), "info", "missing.zip");
         assertEquals(5, missing.code);
@@ -130,6 +168,7 @@ class RecoveryCliSambaIntegrationTest {
             assertArrayEquals(unmanagedFixture, read(storage, "unmanaged fixture.zip"));
             assertEquals(ownershipBefore, new BackupOwnershipStore(storage, RemotePath.of(""), "recovery-cli").list());
         }
+        assertEquals(serverPropertiesBefore, Files.readString(simulatedServerFile));
         assertEquals(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(original)),
                 ownershipBefore.getFirst().sha256());
     }

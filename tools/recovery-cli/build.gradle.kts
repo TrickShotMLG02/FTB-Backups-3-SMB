@@ -28,6 +28,7 @@ dependencies {
     implementation(project(":integration:ftb-backups-common"))
     implementation(project(":common:storage-smb"))
     implementation(libs.tomlj)
+    implementation(libs.gson)
     runtimeOnly(libs.slf4j.simple)
 
     testImplementation(platform(libs.junit.bom))
