@@ -19,6 +19,8 @@ class SmbModConfigTest {
         assertEquals(false, defaultValue("connection.require_encryption"));
         assertEquals(VerificationPolicy.SHA256.name(), defaultValue("backup.verification"));
         assertEquals(false, defaultValue("backup.delete_local_after_upload"));
+        assertEquals(false, defaultValue("ownership.enabled"));
+        assertEquals("", defaultValue("ownership.owner_id"));
         assertEquals(false, defaultValue("retention.enabled"));
         assertEquals("", defaultValue("retention.owner_id"));
         assertEquals(20, defaultValue("retention.max_backups"));

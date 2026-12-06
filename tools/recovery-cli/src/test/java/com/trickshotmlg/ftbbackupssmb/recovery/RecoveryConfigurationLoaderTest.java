@@ -36,6 +36,10 @@ class RecoveryConfigurationLoaderTest {
                 verification = "SHA256"
                 delete_local_after_upload = true
 
+                [ownership]
+                enabled = "intentionally ignored for read operations"
+                owner_id = ["not", "validated", "by", "inspection"]
+
                 [retention]
                 enabled = "intentionally ignored for read operations"
                 max_backups = "also ignored"
@@ -62,6 +66,7 @@ class RecoveryConfigurationLoaderTest {
         assertEquals(VerificationPolicy.SHA256, settings.verification());
         assertTrue(settings.deleteLocalAfterUpload());
         assertFalse(settings.retentionEnabled());
+        assertFalse(settings.effectiveOwnershipEnabled(), "read-only recovery configuration does not activate creation settings");
     }
 
     @Test void missingValuesUseTheAddonConfigurationDefaults() throws Exception {

@@ -26,6 +26,7 @@ public record SmbAddonSettings(
         boolean requireEncryption,
         VerificationPolicy verification,
         boolean deleteLocalAfterUpload,
+        boolean ownershipRegistrationEnabled, String ownershipOwnerId,
         boolean retentionEnabled, String retentionOwnerId, int retentionMaxBackups,
         int retentionMaxAgeDays, long retentionMaxTotalSizeGib) {
 
@@ -33,7 +34,19 @@ public record SmbAddonSettings(
             String passwordEnvironmentVariable, String password, int connectTimeoutSeconds, int socketTimeoutSeconds,
             boolean requireSigning, boolean requireEncryption, VerificationPolicy verification, boolean deleteLocalAfterUpload) {
         this(host, port, share, directory, domain, username, passwordEnvironmentVariable, password, connectTimeoutSeconds,
-                socketTimeoutSeconds, requireSigning, requireEncryption, verification, deleteLocalAfterUpload, false, "", 20, 0, 0);
+                socketTimeoutSeconds, requireSigning, requireEncryption, verification, deleteLocalAfterUpload,
+                false, "", false, "", 20, 0, 0);
+    }
+
+    /** Compatibility constructor for callers using the v0.3.x retention-only settings shape. */
+    public SmbAddonSettings(String host, int port, String share, String directory, String domain, String username,
+            String passwordEnvironmentVariable, String password, int connectTimeoutSeconds, int socketTimeoutSeconds,
+            boolean requireSigning, boolean requireEncryption, VerificationPolicy verification, boolean deleteLocalAfterUpload,
+            boolean retentionEnabled, String retentionOwnerId, int retentionMaxBackups,
+            int retentionMaxAgeDays, long retentionMaxTotalSizeGib) {
+        this(host, port, share, directory, domain, username, passwordEnvironmentVariable, password, connectTimeoutSeconds,
+                socketTimeoutSeconds, requireSigning, requireEncryption, verification, deleteLocalAfterUpload,
+                false, "", retentionEnabled, retentionOwnerId, retentionMaxBackups, retentionMaxAgeDays, retentionMaxTotalSizeGib);
     }
 
     public SmbAddonSettings {
@@ -45,6 +58,8 @@ public record SmbAddonSettings(
         Objects.requireNonNull(passwordEnvironmentVariable);
         Objects.requireNonNull(password);
         Objects.requireNonNull(verification);
+        Objects.requireNonNull(ownershipOwnerId);
+        Objects.requireNonNull(retentionOwnerId);
         if (port < 1 || port > 65535) throw new IllegalArgumentException("SMB port must be between 1 and 65535");
         if (connectTimeoutSeconds < 1 || socketTimeoutSeconds < 1) throw new IllegalArgumentException("SMB timeouts must be positive");
     }
@@ -84,17 +99,53 @@ public record SmbAddonSettings(
     }
 
     public BackupOptions backupOptions() {
-        if (deleteLocalAfterUpload && verification != VerificationPolicy.SHA256) {
-            throw new IllegalStateException("backup.delete_local_after_upload requires SHA256 verification");
-        }
         return new BackupOptions(6, verification, ExtractionLimits.defaults());
     }
 
-    /** Validates optional retention only when a successful backup is ready to register. */
+    /** True when either independent ownership registration or legacy retention requires managed records. */
+    public boolean effectiveOwnershipEnabled() {
+        return ownershipRegistrationEnabled || retentionEnabled;
+    }
+
+    /** Resolves the one canonical owner ID shared by ownership registration and retention. */
+    public String effectiveOwnerId() {
+        if (!effectiveOwnershipEnabled()) return null;
+        String ownershipId = canonicalOwnerId(ownershipOwnerId, "ownership.owner_id");
+        String legacyId = canonicalOwnerId(retentionOwnerId, "retention.owner_id");
+        if (ownershipId != null && legacyId != null && !ownershipId.equals(legacyId)) {
+            throw new IllegalStateException("ownership.owner_id and retention.owner_id identify different owners");
+        }
+        String effective = ownershipId != null ? ownershipId : legacyId;
+        if (effective == null) throw new IllegalStateException("Configure ownership.owner_id or retention.owner_id when ownership or retention is enabled");
+        return effective;
+    }
+
+    /** Validates and canonicalizes an owner ID without requiring any retention limit to be active. */
+    public String validatedEffectiveOwnerId() {
+        String effective = effectiveOwnerId();
+        if (effective == null) throw new IllegalStateException("Remote ownership registration is disabled");
+        if (verification != VerificationPolicy.SHA256) {
+            throw new IllegalStateException("ownership.enabled requires backup.verification = SHA256");
+        }
+        return effective;
+    }
+
+    /** Validates retention limits only when retention is enabled. */
     public RetentionPolicy retentionPolicy() {
         if (!retentionEnabled) return null;
         if (verification != VerificationPolicy.SHA256) throw new IllegalStateException("retention.enabled requires backup.verification = SHA256");
-        return new RetentionPolicy(retentionOwnerId, retentionMaxBackups, retentionMaxAgeDays, retentionMaxTotalSizeGib);
+        RetentionPolicy policy = new RetentionPolicy(effectiveOwnerId(), retentionMaxBackups, retentionMaxAgeDays, retentionMaxTotalSizeGib);
+        policy.maxTotalBytes();
+        return policy;
+    }
+
+    private static String canonicalOwnerId(String value, String setting) {
+        if (value.isEmpty()) return null;
+        try {
+            return new RetentionPolicy(value, 1, 0, 0).ownerId();
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalStateException(setting + " must be a valid portable owner identifier", invalid);
+        }
     }
 
     public RemotePath remotePath(String fileName) {

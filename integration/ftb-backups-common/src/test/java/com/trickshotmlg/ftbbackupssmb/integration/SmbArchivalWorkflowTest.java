@@ -76,6 +76,34 @@ class SmbArchivalWorkflowTest {
     }
 
     @Test
+    void independentOwnershipKeepsMultipleManagedBackupsWhenRetentionIsDisabled() throws Exception {
+        LocalStorage storage = openLocalStorage(temp.resolve("independent-ownership-remote"));
+        SmbAddonSettings settings = ownershipSettings(false, "survival", false, "", 0);
+        SmbArchivalWorkflow workflow = workflow(() -> settings, key -> "test-password", config -> storage);
+        Path firstSource = Files.writeString(temp.resolve("independent-first.txt"), "first managed archive");
+        Path secondSource = Files.writeString(temp.resolve("independent-second.txt"), "second managed archive");
+        Path first = temp.resolve("independent-backups/first.zip");
+        Path second = temp.resolve("independent-backups/second.zip");
+
+        workflow.createArchive(first, new MapBuilder().add(firstSource, "world/data.txt").values(), 5, null, null);
+        workflow.createArchive(second, new MapBuilder().add(secondSource, "world/data.txt").values(), 5, null, null);
+
+        assertTrue(storage.exists(RemotePath.of("first.zip")));
+        assertTrue(storage.exists(RemotePath.of("second.zip")), "disabled retention must not prune older managed backups");
+        var records = new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage, RemotePath.of(""), "survival").list();
+        assertEquals(2, records.size());
+        assertTrue(records.stream().allMatch(record -> record.ownerId().equals("survival")));
+        var inventory = new com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupInventory(storage).scan(RemotePath.of(""));
+        assertTrue(inventory.complete());
+        assertEquals(2, inventory.entries().size());
+        var verifier = new com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupVerifier(storage);
+        for (var entry : inventory.entries()) {
+            assertEquals(com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupVerificationResult.Status.VERIFIED,
+                    verifier.verify(RemotePath.of(""), entry).status());
+        }
+    }
+
+    @Test
     void ownershipRegistrationFailurePreservesLocalAndPublishedRemoteArchives() throws Exception {
         LocalStorage storage = openLocalStorage(temp.resolve("ownership-failure-remote"));
         storage.failOwnershipRegistration = true;
@@ -183,20 +211,22 @@ class SmbArchivalWorkflowTest {
     }
 
     @Test
-    void retentionDisabledKeepsLegacyUnmanagedPublicationAndLocalDeletionBehavior() throws Exception {
+    void retentionDisabledWithoutOwnershipKeepsLocalFallbackForUnmanagedPublication() throws Exception {
         LocalStorage storage = openLocalStorage(temp.resolve("retention-disabled-remote"));
         Path source = Files.writeString(temp.resolve("retention-disabled-source.txt"), "legacy behavior");
         Path archive = temp.resolve("retention-disabled-backups/unmanaged.zip");
         SmbAddonSettings settings = settings(true, VerificationPolicy.SHA256);
+        List<String> logs = new ArrayList<>();
         SmbArchivalWorkflow workflow = workflow(() -> settings, key -> "test-password", config -> storage);
 
-        long result = workflow.createArchive(archive, new MapBuilder().add(source, "world/data.txt").values(), 5, null, null);
+        long result = workflow.createArchive(archive, new MapBuilder().add(source, "world/data.txt").values(), 5, null, logs::add);
 
-        assertFalse(Files.exists(archive), "existing retention-disabled deletion semantics are preserved");
+        assertTrue(Files.isRegularFile(archive), "unmanaged remote publication must not remove the local recovery copy");
         assertTrue(storage.exists(RemotePath.of("unmanaged.zip")));
         assertEquals(Files.size(storage.file("unmanaged.zip")), result);
         assertTrue(new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage, RemotePath.of(""), "workflow-test")
                 .list().isEmpty(), "ownership remains intentionally disabled with retention");
+        assertTrue(logs.stream().anyMatch(line -> line.contains("enable ownership.enabled")));
     }
 
     @Test
@@ -484,14 +514,134 @@ class SmbArchivalWorkflowTest {
         Path source = Files.writeString(temp.resolve("source-delete.txt"), "remote verified");
         Path archive = temp.resolve("backups/delete.zip");
         LocalStorage storage = new LocalStorage(temp.resolve("remote-delete"));
-        SmbArchivalWorkflow workflow = workflow(() -> settings(true, VerificationPolicy.SHA256), key -> "password", config -> storage);
+        SmbArchivalWorkflow workflow = workflow(() -> ownershipSettings(true, "workflow-test", false, "", 0), key -> "password", config -> storage);
 
         long result = workflow.createArchive(archive, new MapBuilder().add(source, "source.txt").values(), 5, null, null);
 
         assertFalse(Files.exists(archive));
-        assertEquals(1, storage.closeCalls);
+        assertEquals(3, storage.closeCalls, "publication, ownership registration, and current-archive verification use separately closed handles");
         assertTrue(storage.exists(RemotePath.of("delete.zip")));
         assertEquals(Files.size(storage.file("delete.zip")), result);
+    }
+
+    @Test
+    void independentOwnershipAllowsSafeLocalDeletionWithoutRetention() throws Exception {
+        Path source = Files.writeString(temp.resolve("independent-delete-source.txt"), "managed before local cleanup");
+        Path archive = temp.resolve("independent-delete-backups/managed.zip");
+        LocalStorage storage = openLocalStorage(temp.resolve("independent-delete-remote"));
+        SmbAddonSettings settings = ownershipSettings(true, "survival", false, "", 5);
+        SmbArchivalWorkflow workflow = workflow(() -> settings, key -> "test-password", config -> storage);
+
+        workflow.createArchive(archive, new MapBuilder().add(source, "world/data.txt").values(), 5, null, null);
+
+        assertFalse(Files.exists(archive));
+        assertTrue(storage.exists(RemotePath.of("managed.zip")));
+        assertEquals(1, new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage, RemotePath.of(""), "survival")
+                .list().size());
+    }
+
+    @Test
+    void unownedRemotePublicationDoesNotDeleteLocalFallbackAndExplainsWhy() throws Exception {
+        Path source = Files.writeString(temp.resolve("unmanaged-delete-source.txt"), "retain local recovery copy");
+        Path archive = temp.resolve("unmanaged-delete-backups/unmanaged.zip");
+        LocalStorage storage = openLocalStorage(temp.resolve("unmanaged-delete-remote"));
+        SmbAddonSettings settings = new SmbAddonSettings("server", 445, "share", "backups", "", "backup", "TEST_PASSWORD", "",
+                5, 15, false, false, VerificationPolicy.SHA256, true);
+        List<String> logs = new ArrayList<>();
+        SmbArchivalWorkflow workflow = workflow(() -> settings, key -> "test-password", config -> storage);
+
+        workflow.createArchive(archive, new MapBuilder().add(source, "world/data.txt").values(), 5, null, logs::add);
+
+        assertTrue(Files.isRegularFile(archive));
+        assertTrue(storage.exists(RemotePath.of("unmanaged.zip")));
+        assertTrue(new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage, RemotePath.of(""), "survival")
+                .list().isEmpty());
+        assertTrue(logs.stream().anyMatch(line -> line.contains("ownership.enabled") && line.contains("without enabling remote retention")));
+        assertFalse(String.join("\n", logs).contains("test-password"));
+    }
+
+    @Test
+    void invalidEnabledRetentionPreservesLocalArchiveAfterIndependentOwnershipRegistration() throws Exception {
+        Path source = Files.writeString(temp.resolve("invalid-retention-source.txt"), "registered but not pruned");
+        Path archive = temp.resolve("invalid-retention-backups/current.zip");
+        LocalStorage storage = openLocalStorage(temp.resolve("invalid-retention-remote"));
+        SmbAddonSettings settings = new SmbAddonSettings("server", 445, "share", "backups", "", "backup", "TEST_PASSWORD", "",
+                5, 15, false, false, VerificationPolicy.SHA256, true, true, "survival", true, "SURVIVAL", 0, 0, 0);
+        List<String> logs = new ArrayList<>();
+        SmbArchivalWorkflow workflow = workflow(() -> settings, key -> "test-password", config -> storage);
+
+        workflow.createArchive(archive, new MapBuilder().add(source, "world/data.txt").values(), 5, null, logs::add);
+
+        assertTrue(Files.isRegularFile(archive), "invalid active retention policy must preserve local fallback");
+        assertTrue(storage.exists(RemotePath.of("current.zip")));
+        assertEquals("survival", new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage, RemotePath.of(""), "survival")
+                .read(RemotePath.of("current.zip")).orElseThrow().ownerId());
+        assertTrue(logs.stream().anyMatch(line -> line.contains("retention configuration is invalid")));
+    }
+
+    @Test
+    void independentOwnershipRechecksCurrentDigestBeforeDeletingLocalFallback() throws Exception {
+        Path source = Files.writeString(temp.resolve("ownership-only-integrity-source.txt"), "verified at publication");
+        Path archive = temp.resolve("ownership-only-integrity-backups/current.zip");
+        LocalStorage storage = openLocalStorage(temp.resolve("ownership-only-integrity-remote"));
+        storage.afterOwnershipMove = () -> {
+            try {
+                Path remote = storage.file("current.zip");
+                byte[] bytes = Files.readAllBytes(remote);
+                bytes[bytes.length / 2] ^= 1;
+                Files.write(remote, bytes);
+            } catch (IOException failure) {
+                throw new RuntimeException(failure);
+            }
+        };
+        SmbAddonSettings settings = ownershipSettings(true, "survival", false, "", 0);
+        List<String> logs = new ArrayList<>();
+        SmbArchivalWorkflow workflow = workflow(() -> settings, key -> "test-password", config -> storage);
+
+        workflow.createArchive(archive, new MapBuilder().add(source, "world/data.txt").values(), 5, null, logs::add);
+
+        assertTrue(Files.isRegularFile(archive), "post-registration digest mismatch must preserve the local fallback");
+        assertTrue(storage.exists(RemotePath.of("current.zip")));
+        assertTrue(new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage, RemotePath.of(""), "survival")
+                .read(RemotePath.of("current.zip")).isPresent());
+        assertTrue(logs.stream().anyMatch(line -> line.contains("current archive integrity could not be reconfirmed")));
+    }
+
+    @Test
+    void independentOwnershipVerificationStorageCloseFailurePreservesLocalFallback() throws Exception {
+        Path source = Files.writeString(temp.resolve("ownership-only-close-source.txt"), "verified managed archive");
+        Path archive = temp.resolve("ownership-only-close-backups/current.zip");
+        LocalStorage storage = openLocalStorage(temp.resolve("ownership-only-close-remote"));
+        storage.failCloseOnCall = 3; // Publication, ownership registration, then current-archive verification.
+        SmbAddonSettings settings = ownershipSettings(true, "survival", false, "", 0);
+        List<String> logs = new ArrayList<>();
+        SmbArchivalWorkflow workflow = workflow(() -> settings, key -> "test-password", config -> storage);
+
+        workflow.createArchive(archive, new MapBuilder().add(source, "world/data.txt").values(), 5, null, logs::add);
+
+        assertTrue(Files.isRegularFile(archive), "verification storage closure must succeed before local deletion");
+        assertTrue(storage.exists(RemotePath.of("current.zip")));
+        assertTrue(logs.stream().anyMatch(line -> line.contains("current archive integrity could not be reconfirmed")));
+    }
+
+    @Test
+    void ownershipRegistrationWithoutSha256IsSkippedAndLocalArchiveRemains() throws Exception {
+        Path source = Files.writeString(temp.resolve("ownership-size-only-source.txt"), "not eligible for managed ownership");
+        Path archive = temp.resolve("ownership-size-only-backups/current.zip");
+        LocalStorage storage = openLocalStorage(temp.resolve("ownership-size-only-remote"));
+        SmbAddonSettings settings = new SmbAddonSettings("server", 445, "share", "backups", "", "backup", "TEST_PASSWORD", "",
+                5, 15, false, false, VerificationPolicy.SIZE, true, true, "survival", false, "", 0, 0, 0);
+        List<String> logs = new ArrayList<>();
+        SmbArchivalWorkflow workflow = workflow(() -> settings, key -> "test-password", config -> storage);
+
+        workflow.createArchive(archive, new MapBuilder().add(source, "world/data.txt").values(), 5, null, logs::add);
+
+        assertTrue(Files.isRegularFile(archive));
+        assertTrue(storage.exists(RemotePath.of("current.zip")));
+        assertTrue(new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage, RemotePath.of(""), "survival")
+                .list().isEmpty());
+        assertTrue(logs.stream().anyMatch(line -> line.contains("ownership registration was not attempted")
+                && line.contains("IllegalStateException")));
     }
 
     @Test
@@ -531,7 +681,7 @@ class SmbArchivalWorkflowTest {
         Path archive = temp.resolve("backups/failed-delete.zip");
         LocalStorage storage = new LocalStorage(temp.resolve("remote-fail-delete"));
         storage.failMove = true;
-        SmbArchivalWorkflow workflow = workflow(() -> settings(true, VerificationPolicy.SHA256), key -> "password", config -> storage);
+        SmbArchivalWorkflow workflow = workflow(() -> ownershipSettings(true, "workflow-test", false, "", 0), key -> "password", config -> storage);
 
         assertThrows(IOException.class, () -> workflow.createArchive(archive,
                 new MapBuilder().add(source, "source.txt").values(), 5, null, null));
@@ -541,12 +691,19 @@ class SmbArchivalWorkflowTest {
     }
 
     @Test
-    void rejectsNonSha256DeletionBeforeCreatingTheLocalArchive() {
-        Path archive = temp.resolve("backups/no-delete.zip");
-        SmbArchivalWorkflow workflow = workflow(() -> settings(true, VerificationPolicy.SIZE), key -> "password",
-                config -> { throw new AssertionError("storage should not open"); });
-        assertThrows(IllegalStateException.class, () -> workflow.createArchive(archive, java.util.Map.of(), 5, null, null));
-        assertFalse(Files.exists(archive));
+    void sizeOnlyUnmanagedPublicationKeepsLocalArchiveDespiteDeletionRequest() throws Exception {
+        Path source = Files.writeString(temp.resolve("size-only-unmanaged-source.txt"), "publication can use configured size verification");
+        Path archive = temp.resolve("backups/size-only-unmanaged.zip");
+        LocalStorage storage = openLocalStorage(temp.resolve("size-only-unmanaged-remote"));
+        List<String> logs = new ArrayList<>();
+        SmbArchivalWorkflow workflow = workflow(() -> settings(true, VerificationPolicy.SIZE), key -> "password", config -> storage);
+
+        long result = workflow.createArchive(archive, new MapBuilder().add(source, "world/data.txt").values(), 5, null, logs::add);
+
+        assertTrue(Files.isRegularFile(archive));
+        assertTrue(storage.exists(RemotePath.of("size-only-unmanaged.zip")));
+        assertEquals(Files.size(storage.file("size-only-unmanaged.zip")), result);
+        assertTrue(logs.stream().anyMatch(line -> line.contains("enable ownership.enabled")));
     }
 
     @Test
@@ -561,7 +718,7 @@ class SmbArchivalWorkflowTest {
             } catch (IOException e) { throw new RuntimeException(e); }
         };
         List<String> logs = new ArrayList<>();
-        SmbArchivalWorkflow workflow = workflow(() -> settings(true, VerificationPolicy.SHA256), key -> "password", config -> storage);
+        SmbArchivalWorkflow workflow = workflow(() -> ownershipSettings(true, "workflow-test", false, "", 0), key -> "password", config -> storage);
 
         assertTrue(workflow.createArchive(archive, new MapBuilder().add(source, "source.txt").values(), 5,
                 null, logs::add) > 0);
@@ -657,7 +814,8 @@ class SmbArchivalWorkflowTest {
 
     private static SmbAddonSettings retentionSettings() {
         return new SmbAddonSettings("server", 445, "share", "backups", "", "backup", "TEST_PASSWORD", "",
-                5, 15, false, false, VerificationPolicy.SHA256, false, true, "workflow-test", 2, 0, 0);
+                5, 15, false, false, VerificationPolicy.SHA256, false, true, "Workflow-Test",
+                true, "workflow-test", 2, 0, 0);
     }
 
     private static SmbAddonSettings remoteRestoreSettings() {
@@ -668,6 +826,13 @@ class SmbArchivalWorkflowTest {
     private static SmbAddonSettings deletionWithRetentionSettings(String owner, int maxBackups) {
         return new SmbAddonSettings("server", 445, "share", "backups", "", "backup", "TEST_PASSWORD", "",
                 5, 15, false, false, VerificationPolicy.SHA256, true, true, owner, maxBackups, 0, 0);
+    }
+
+    private static SmbAddonSettings ownershipSettings(boolean deleteLocal, String owner, boolean retentionEnabled,
+                                                       String legacyOwner, int maxBackups) {
+        return new SmbAddonSettings("server", 445, "share", "backups", "", "backup", "TEST_PASSWORD", "",
+                5, 15, false, false, VerificationPolicy.SHA256, deleteLocal, true, owner,
+                retentionEnabled, legacyOwner, maxBackups, 0, 0);
     }
 
     private static Path createZip(String contents, Path archive) throws IOException {

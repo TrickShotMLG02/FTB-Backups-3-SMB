@@ -48,9 +48,13 @@ require_encryption = false
 verification = "SHA256"
 delete_local_after_upload = false
 
+[ownership]
+enabled = true
+owner_id = "survival"
+
 [retention]
 enabled = false
-owner_id = "survival"
+owner_id = ""
 max_backups = 20
 max_age_days = 0
 max_total_size_gib = 0
@@ -58,7 +62,11 @@ max_total_size_gib = 0
 
 Set the `FTB_SMB_PASSWORD` environment variable on the server to use it; a non-empty environment value takes precedence over `password`. If it is unset or empty, the configured password is used. Set `password_env = ""` to disable environment lookup. Direct passwords are stored in plaintext in this server-local file, so limit file access. Resolved environment values are not written back to disk, and credentials are not synchronized to clients. The addon configuration is excluded from backup manifests.
 
-SHA-256 verification is the default. Local archive deletion and remote retention both require SHA-256 verification. Local deletion defaults to `false`; when enabled it removes only the newly created local ZIP after successful remote publication and current-archive integrity verification. FTB creates a temporary local ZIP before publication, so allow enough local disk space for the archive.
+SHA-256 verification is the default. Managed ownership registration requires SHA-256 verification; active retention also requires SHA-256 and at least one enabled retention limit. Ownership is independent from retention: `ownership.enabled = true` registers backups so inventory, verification, downloads and missing-local-archive restoration can use them, while `retention.enabled = false` leaves older remote archives untouched.
+
+`ownership.owner_id` is the preferred stable owner ID. When it is empty, `retention.owner_id` is the legacy fallback. Existing installations with `retention.enabled = true` and only `retention.owner_id` continue to register ownership and apply retention. If both IDs are set while ownership is active, they must canonicalize to the same owner. Changing an owner ID does not migrate or adopt existing ownership records; keep it stable for the archive namespace.
+
+Local archive deletion defaults to `false`. When enabled, the addon removes only the newly created local ZIP after SHA-256 verified publication, confirmed ownership registration, successful storage closure and current-backup safety checks. If both ownership and retention are disabled, the remote archive remains unmanaged and the local ZIP is kept with a warning; enable ownership to allow safe deletion without enabling automatic retention. This is an intentional safety change from v0.3.x. Disabling retention does not remove existing ownership metadata or delete older remote archives. FTB still creates a temporary local ZIP before publication, so allow enough local disk space for the archive.
 
 ## Administrator commands
 

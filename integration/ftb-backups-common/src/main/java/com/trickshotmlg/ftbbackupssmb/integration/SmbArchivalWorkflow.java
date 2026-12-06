@@ -15,6 +15,11 @@ import com.trickshotmlg.ftbbackupssmb.backup.RetentionResult;
 import com.trickshotmlg.ftbbackupssmb.backup.RetentionPolicy;
 import com.trickshotmlg.ftbbackupssmb.backup.RetentionExecutionException;
 import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupDownloadResult;
+import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupEntry;
+import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupInventory;
+import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupVerifier;
+import com.trickshotmlg.ftbbackupssmb.backup.RemoteBackupVerificationResult;
+import com.trickshotmlg.ftbbackupssmb.backup.VerificationPolicy;
 import com.trickshotmlg.ftbbackupssmb.smb.SmbConfiguration;
 import com.trickshotmlg.ftbbackupssmb.storage.RemotePath;
 import com.trickshotmlg.ftbbackupssmb.storage.Storage;
@@ -65,8 +70,8 @@ public final class SmbArchivalWorkflow {
     /**
      * Creates FTB's local ZIP, then publishes and verifies a remote copy before returning its exact size.
      * The local archive is retained if remote publication fails or configured ownership registration cannot be
-     * confirmed. When retention is intentionally disabled, ownership remains unregistered for compatibility.
-     * Optional local deletion happens only after storage closes successfully and this operation can identify its archive.
+     * confirmed. Ownership registration is independent from optional retention. Configured local deletion requires
+     * confirmed managed ownership, SHA-256 verification, and current-backup safety.
      */
     public long createArchive(Path archivePath, java.util.Map<Path, String> manifest, int compressionLevel,
                               Consumer<String> progress, Consumer<String> log) throws Exception {
@@ -91,7 +96,8 @@ public final class SmbArchivalWorkflow {
                     .collect(java.util.stream.Collectors.toUnmodifiableSet());
             ArchiveResult created = ZipArchives.create(archiveManifest, temporary, compressionLevel, update ->
                     notifyFileProgress(fileNames, progress, update));
-            if (operationSettings.deleteLocalAfterUpload()) {
+            if (operationSettings.deleteLocalAfterUpload() && operationSettings.effectiveOwnershipEnabled()
+                    && operationSettings.verification() == VerificationPolicy.SHA256) {
                 try {
                     localIdentity = captureIdentity(temporary);
                 } catch (IOException | SecurityException identityFailure) {
@@ -116,24 +122,35 @@ public final class SmbArchivalWorkflow {
                 }
                 if (operationSettings.deleteLocalAfterUpload() && localIdentity != null) localIdentity = localIdentity.withRemoteDigest(published.sha256());
                 sendLogSafely(log, "Published verified SMB backup " + remote);
-                boolean ownershipRequired = operationSettings.retentionEnabled();
-                boolean ownershipConfirmed = !ownershipRequired; // Retention-disabled installs intentionally do not register ownership.
+                boolean ownershipRequired = operationSettings.effectiveOwnershipEnabled();
+                boolean ownershipConfirmed = false;
                 boolean currentArchiveSafeToClean = true;
+                String ownerId = null;
                 RetentionPolicy policy = null;
                 if (ownershipRequired) {
                     try {
-                        policy = operationSettings.retentionPolicy();
+                        ownerId = operationSettings.validatedEffectiveOwnerId();
                     } catch (RuntimeException invalid) {
                         sendLogSafely(log, "Remote ownership registration was not attempted because its configuration is invalid ("
                                 + invalid.getClass().getSimpleName() + ")");
+                        currentArchiveSafeToClean = false;
                     }
                 }
-                if (policy != null) {
-                    ManagedBackup managed = new ManagedBackup(policy.ownerId(), remote, java.time.Instant.now(),
+                if (operationSettings.retentionEnabled()) {
+                    try {
+                        policy = operationSettings.retentionPolicy();
+                    } catch (RuntimeException invalid) {
+                        currentArchiveSafeToClean = false;
+                        sendLogSafely(log, "Remote retention configuration is invalid; retention was not applied and the local fallback will be preserved ("
+                                + invalid.getClass().getSimpleName() + ")");
+                    }
+                }
+                if (ownerId != null) {
+                    ManagedBackup managed = new ManagedBackup(ownerId, remote, java.time.Instant.now(),
                             published.archiveResult().archiveBytes(), published.sha256());
                     try {
                         try (Storage storage = storageFactory.open(smbConfiguration)) {
-                            new BackupOwnershipStore(storage, RemotePath.of(""), policy.ownerId()).publish(managed);
+                            new BackupOwnershipStore(storage, RemotePath.of(""), ownerId).publish(managed);
                         }
                         ownershipConfirmed = true;
                         sendLogSafely(log, "Registered ownership metadata for remote backup " + remote);
@@ -142,7 +159,7 @@ public final class SmbArchivalWorkflow {
                                 + registrationFailure.getClass().getSimpleName() + ")");
                     }
 
-                    if (ownershipConfirmed) {
+                    if (ownershipConfirmed && policy != null) {
                         try (Storage storage = storageFactory.open(smbConfiguration)) {
                             RetentionResult retained = new RetentionService(storage).execute(RemotePath.of(""), policy, managed, java.time.Instant.now());
                             sendLogSafely(log, "Remote retention completed: deleted " + retained.deleted().size() + " backup(s), reclaimed " + retained.reclaimedBytes() + " bytes"
@@ -169,8 +186,20 @@ public final class SmbArchivalWorkflow {
                         }
                     }
                 }
+                if (ownershipConfirmed && !operationSettings.retentionEnabled() && operationSettings.deleteLocalAfterUpload()) {
+                    try (Storage storage = storageFactory.open(smbConfiguration)) {
+                        verifyCurrentManagedArchive(storage, remote);
+                    } catch (Exception verificationFailure) {
+                        currentArchiveSafeToClean = false;
+                        sendLogSafely(log, "Remote ownership was registered, but current archive integrity could not be reconfirmed; kept the local archive ("
+                                + verificationFailure.getClass().getSimpleName() + ")");
+                    }
+                }
                 if (operationSettings.deleteLocalAfterUpload()) {
-                    if (!ownershipConfirmed) {
+                    if (!ownershipRequired) {
+                        sendLogSafely(log, "Kept local archive because managed ownership registration is disabled; enable ownership.enabled to allow safe deletion without enabling remote retention: "
+                                + destination.getFileName());
+                    } else if (!ownershipConfirmed) {
                         sendLogSafely(log, "Kept local archive because remote ownership registration was not confirmed: " + destination.getFileName());
                     } else if (!currentArchiveSafeToClean) {
                         sendLogSafely(log, "Kept local archive because current remote backup integrity or ownership could not be reconfirmed: " + destination.getFileName());
@@ -312,6 +341,20 @@ public final class SmbArchivalWorkflow {
             if (current.getSuppressed().length > 0) return true;
         }
         return false;
+    }
+
+    /** Reuses managed inventory selection and streamed verification before deleting without a retention pass. */
+    private static void verifyCurrentManagedArchive(Storage storage, RemotePath remote) throws IOException {
+        RemoteBackupInventory inventoryService = new RemoteBackupInventory(storage);
+        var inventory = inventoryService.scan(RemotePath.of(""));
+        if (!inventory.complete()) throw new IOException("Managed archive inventory is incomplete");
+        RemoteBackupEntry selected = inventory.entries().stream().filter(entry -> entry.path().equals(remote)).findFirst()
+                .orElseThrow(() -> new IOException("Current managed archive is absent from inventory"));
+        if (selected.status() != RemoteBackupEntry.Status.MANAGED_SIZE_MATCH)
+            throw new IOException("Current managed archive is not uniquely selectable");
+        RemoteBackupVerificationResult verification = new RemoteBackupVerifier(storage).verify(RemotePath.of(""), selected);
+        if (verification.status() != RemoteBackupVerificationResult.Status.VERIFIED)
+            throw new IOException("Current managed archive verification failed (" + verification.status() + ")");
     }
 
     private static LocalFileIdentity captureIdentity(Path archive) throws IOException {

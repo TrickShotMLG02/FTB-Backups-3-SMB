@@ -60,10 +60,75 @@ class SmbAddonSettingsTest {
                 "", "PASS", 1, 1, true, false, VerificationPolicy.SHA256, false).toSmbConfiguration(key -> null));
     }
 
-    @Test void localDeletionRequiresSha256Verification() {
-        assertThrows(IllegalStateException.class, () -> settings(445, 1, "pass", VerificationPolicy.SIZE, true).backupOptions());
+    @Test void configuredVerificationIsPreservedWhenLocalDeletionCannotBeManaged() {
+        assertEquals(VerificationPolicy.SIZE,
+                settings(445, 1, "pass", VerificationPolicy.SIZE, true).backupOptions().verification());
         assertEquals(VerificationPolicy.SHA256,
                 settings(445, 1, "pass", VerificationPolicy.SHA256, true).backupOptions().verification());
+    }
+
+    @Test void legacyRetentionConfigurationContinuesToEnableOwnership() {
+        SmbAddonSettings legacy = new SmbAddonSettings("host", 445, "share", "", "", "user", "", "pass",
+                10, 60, true, false, VerificationPolicy.SHA256, false, true, "Survival-1", 20, 0, 0);
+
+        assertTrue(legacy.effectiveOwnershipEnabled());
+        assertEquals("survival-1", legacy.validatedEffectiveOwnerId());
+        assertEquals("survival-1", legacy.retentionPolicy().ownerId());
+    }
+
+    @Test void independentOwnershipDoesNotRequireRetentionLimits() {
+        SmbAddonSettings independent = ownershipSettings(true, "Survival", false, "", 0, 0, 0,
+                VerificationPolicy.SHA256);
+
+        assertTrue(independent.effectiveOwnershipEnabled());
+        assertEquals("survival", independent.validatedEffectiveOwnerId());
+        assertNull(independent.retentionPolicy());
+    }
+
+    @Test void legacyRetentionOwnerIsFallbackForIndependentOwnership() {
+        SmbAddonSettings independent = ownershipSettings(true, "", false, "Legacy-Survival", 0, 0, 0,
+                VerificationPolicy.SHA256);
+        assertEquals("legacy-survival", independent.validatedEffectiveOwnerId());
+        assertNull(independent.retentionPolicy());
+    }
+
+    @Test void preferredAndLegacyOwnerIdsMustHaveMatchingCanonicalIdentity() {
+        SmbAddonSettings matching = ownershipSettings(true, "Survival", true, "survival", 10, 0, 0,
+                VerificationPolicy.SHA256);
+        assertEquals("survival", matching.validatedEffectiveOwnerId());
+        assertEquals("survival", matching.retentionPolicy().ownerId());
+
+        SmbAddonSettings conflicting = ownershipSettings(true, "survival-a", true, "survival-b", 10, 0, 0,
+                VerificationPolicy.SHA256);
+        assertTrue(assertThrows(IllegalStateException.class, conflicting::validatedEffectiveOwnerId)
+                .getMessage().contains("different owners"));
+        assertThrows(IllegalStateException.class, conflicting::retentionPolicy);
+    }
+
+    @Test void activeOwnershipRequiresValidEffectiveOwnerAndSha256() {
+        SmbAddonSettings missing = ownershipSettings(true, "", false, "", 0, 0, 0, VerificationPolicy.SHA256);
+        assertThrows(IllegalStateException.class, missing::validatedEffectiveOwnerId);
+        SmbAddonSettings invalid = ownershipSettings(true, "CON", false, "", 0, 0, 0, VerificationPolicy.SHA256);
+        assertThrows(IllegalStateException.class, invalid::validatedEffectiveOwnerId);
+        SmbAddonSettings wrongVerification = ownershipSettings(true, "survival", false, "", 0, 0, 0,
+                VerificationPolicy.SIZE);
+        assertTrue(assertThrows(IllegalStateException.class, wrongVerification::validatedEffectiveOwnerId)
+                .getMessage().contains("SHA256"));
+    }
+
+    @Test void invalidEnabledRetentionLimitDoesNotInvalidateIndependentOwnerIdentity() {
+        SmbAddonSettings settings = ownershipSettings(true, "survival", true, "", 0, 0, Long.MAX_VALUE,
+                VerificationPolicy.SHA256);
+        assertEquals("survival", settings.validatedEffectiveOwnerId());
+        assertThrows(IllegalArgumentException.class, settings::retentionPolicy,
+                "the retention byte conversion must be validated before the workflow attempts cleanup");
+    }
+
+    @Test void disabledOwnershipIgnoresOwnerIdsAndRetentionLimits() {
+        SmbAddonSettings defaults = ownershipSettings(false, "", false, "", 0, 0, 0, VerificationPolicy.SIZE);
+        assertFalse(defaults.effectiveOwnershipEnabled());
+        assertNull(defaults.effectiveOwnerId());
+        assertNull(defaults.retentionPolicy());
     }
 
     @Test void remoteFilenameIsResolvedUnderConfiguredDirectoryAndRejectsTraversal() {
@@ -87,5 +152,13 @@ class SmbAddonSettingsTest {
                                              boolean deleteLocal) {
         return new SmbAddonSettings("host", port, "share", "", "", "user", "", password, timeout, 60,
                 true, false, verification, deleteLocal);
+    }
+
+    private static SmbAddonSettings ownershipSettings(boolean ownershipEnabled, String ownershipOwner,
+            boolean retentionEnabled, String retentionOwner, int maxBackups, int maxAgeDays,
+            long maxTotalSize, VerificationPolicy verification) {
+        return new SmbAddonSettings("host", 445, "share", "", "", "user", "", "pass", 10, 60,
+                true, false, verification, false, ownershipEnabled, ownershipOwner,
+                retentionEnabled, retentionOwner, maxBackups, maxAgeDays, maxTotalSize);
     }
 }

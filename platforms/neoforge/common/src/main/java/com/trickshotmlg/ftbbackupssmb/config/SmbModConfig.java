@@ -21,6 +21,8 @@ public final class SmbModConfig {
     private static final ModConfigSpec.BooleanValue REQUIRE_ENCRYPTION;
     private static final ModConfigSpec.ConfigValue<String> VERIFICATION;
     private static final ModConfigSpec.BooleanValue DELETE_LOCAL_AFTER_UPLOAD;
+    private static final ModConfigSpec.BooleanValue OWNERSHIP_ENABLED;
+    private static final ModConfigSpec.ConfigValue<String> OWNERSHIP_OWNER;
     private static final ModConfigSpec.BooleanValue RETENTION_ENABLED;
     private static final ModConfigSpec.ConfigValue<String> RETENTION_OWNER;
     private static final ModConfigSpec.ConfigValue<Integer> RETENTION_COUNT;
@@ -55,13 +57,19 @@ public final class SmbModConfig {
         VERIFICATION = builder.comment("Remote verification policy: NONE, SIZE or SHA256.")
                 .defineInList("verification", VerificationPolicy.SHA256.name(),
                 java.util.Arrays.stream(VerificationPolicy.values()).map(Enum::name).toList());
-        DELETE_LOCAL_AFTER_UPLOAD = builder.comment("Delete the newly created local archive after successful remote SHA-256 verification and publication.")
+        DELETE_LOCAL_AFTER_UPLOAD = builder.comment("Delete the local archive only after SHA-256 verified publication and confirmed managed ownership. Ownership must be enabled; retention is not required.")
                 .define("delete_local_after_upload", false);
         builder.pop();
-        builder.push("retention");
-        RETENTION_ENABLED = builder.comment("Enable independent remote retention after successful, verified backups.")
+        builder.push("ownership");
+        OWNERSHIP_ENABLED = builder.comment("Register verified remote archives as managed backups. Independent from automatic retention.")
                 .define("enabled", false);
-        RETENTION_OWNER = builder.comment("Stable lowercase ASCII owner ID; required when retention is enabled.")
+        OWNERSHIP_OWNER = builder.comment("Preferred stable owner ID for managed backups; retained remote records are never migrated when this changes.")
+                .define("owner_id", "");
+        builder.pop();
+        builder.push("retention");
+        RETENTION_ENABLED = builder.comment("Enable remote pruning after ownership registration. Also enables ownership for legacy configurations.")
+                .define("enabled", false);
+        RETENTION_OWNER = builder.comment("Legacy owner ID fallback for ownership.owner_id; also retained for existing configurations.")
                 .define("owner_id", "");
         RETENTION_COUNT = builder.comment("Maximum managed remote backups; must be 0 or greater, and zero disables this limit.")
                 .define("max_backups", 20, value -> value instanceof Integer number && number >= 0);
@@ -85,7 +93,8 @@ public final class SmbModConfig {
         }
         return new SmbAddonSettings(HOST.get(), PORT.get(), SHARE.get(), DIRECTORY.get(), DOMAIN.get(), USERNAME.get(),
                 PASSWORD_ENV.get(), PASSWORD.get(), CONNECT_TIMEOUT.get(), SOCKET_TIMEOUT.get(), REQUIRE_SIGNING.get(),
-                REQUIRE_ENCRYPTION.get(), verification, DELETE_LOCAL_AFTER_UPLOAD.get(), RETENTION_ENABLED.get(),
+                REQUIRE_ENCRYPTION.get(), verification, DELETE_LOCAL_AFTER_UPLOAD.get(), OWNERSHIP_ENABLED.get(),
+                OWNERSHIP_OWNER.get(), RETENTION_ENABLED.get(),
                 RETENTION_OWNER.get(), RETENTION_COUNT.get(), RETENTION_AGE.get(), RETENTION_SIZE.get());
     }
 }
