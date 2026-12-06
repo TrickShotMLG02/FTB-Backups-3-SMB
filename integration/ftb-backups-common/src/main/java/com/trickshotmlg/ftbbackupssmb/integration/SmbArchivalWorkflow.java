@@ -154,8 +154,14 @@ public final class SmbArchivalWorkflow {
                         } catch (RetentionExecutionException olderBackupFailure) {
                             // Retention throws this only after checking that the current archive is correctly registered and intact.
                             // The failed cleanup is limited to an older candidate; the newly published backup remains usable.
-                            sendLogSafely(log, "Current remote backup remains registered and verified, but retention failed on an older backup ("
-                                    + olderBackupFailure.getClass().getSimpleName() + ")");
+                            if (hasSuppressedFailure(olderBackupFailure)) {
+                                currentArchiveSafeToClean = false;
+                                sendLogSafely(log, "Retention failed on an older backup and resource cleanup also failed; kept the current local archive because operation outcome is uncertain ("
+                                        + olderBackupFailure.getClass().getSimpleName() + ")");
+                            } else {
+                                sendLogSafely(log, "Current remote backup remains registered and verified, but retention failed on an older backup ("
+                                        + olderBackupFailure.getClass().getSimpleName() + ")");
+                            }
                         } catch (Exception retentionFailure) {
                             currentArchiveSafeToClean = false;
                             sendLogSafely(log, "Ownership was registered, but retention did not complete and current backup safety could not be reconfirmed ("
@@ -298,6 +304,14 @@ public final class SmbArchivalWorkflow {
         } catch (RuntimeException ignored) {
             // Cleanup is best effort after remote publication; a logging callback cannot turn it into a failure.
         }
+    }
+
+    private static boolean hasSuppressedFailure(Throwable failure) {
+        Set<Throwable> visited = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        for (Throwable current = failure; current != null && visited.add(current); current = current.getCause()) {
+            if (current.getSuppressed().length > 0) return true;
+        }
+        return false;
     }
 
     private static LocalFileIdentity captureIdentity(Path archive) throws IOException {
