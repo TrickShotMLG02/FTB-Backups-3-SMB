@@ -20,7 +20,7 @@ jobs:
           distribution: temurin
           java-version: '25'
       - uses: gradle/actions/setup-gradle@v4
-      - run: ./gradlew clean build test :common:archival:jacocoTestReport :common:backup:jacocoTestReport :common:storage-api:jacocoTestReport :common:storage-smb:jacocoTestReport :integration:ftb-backups-common:jacocoTestReport :platforms:neoforge:mc-1.21.1:jacocoTestReport :platforms:neoforge:mc-1.21.11:jacocoTestReport :platforms:neoforge:mc-26.1.2:jacocoTestReport
+      - run: ./gradlew clean build test :common:archival:jacocoTestReport :common:backup:jacocoTestReport :common:storage-api:jacocoTestReport :common:storage-smb:jacocoTestReport :integration:ftb-backups-common:jacocoTestReport :platforms:neoforge:mc-1.21.1:jacocoTestReport :platforms:neoforge:mc-1.21.11:jacocoTestReport :platforms:neoforge:mc-26.1.2:jacocoTestReport :tools:recovery-cli:jacocoTestReport
       - name: Diagnose Docker environment
         run: |
           docker version || true

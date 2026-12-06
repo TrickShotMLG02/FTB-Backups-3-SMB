@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "com.trickshotmlg.ftbbackups3smb"
-version = "0.4.0-SNAPSHOT"
+version = "0.4.0"
 
 java { toolchain.languageVersion.set(JavaLanguageVersion.of(21)) }
 

@@ -36,7 +36,7 @@ directory = "minecraft/survival"
 domain = ""
 username = "minecraft-backup"
 password_env = "FTB_SMB_PASSWORD"
-password = "replace-with-a-server-local-password"
+password = ""
 
 [connection]
 connect_timeout_seconds = 10
@@ -44,6 +44,45 @@ socket_timeout_seconds = 60
 require_signing = true
 require_encryption = false
 
+```
+
+Set the `FTB_SMB_PASSWORD` environment variable on the server to use it; a non-empty environment value takes precedence over `password`. If it is unset or empty, the configured password is used. Set `password_env = ""` to disable environment lookup. Direct passwords are stored in plaintext in this server-local file, so limit file access. Resolved environment values are not written back to disk, and credentials are not synchronized to clients. The addon configuration is excluded from backup manifests.
+
+SHA-256 verification is the default. Managed ownership registration requires SHA-256 verification; active retention also requires SHA-256 and at least one enabled retention limit. Ownership is independent from retention: `ownership.enabled = true` registers backups so inventory, verification, downloads and missing-local-archive restoration can use them, while `retention.enabled = false` leaves older remote archives untouched.
+
+`backup.creation_mode` selects how FTBBackupsSMB creates the archive. `LOCAL_FIRST` is the backward-compatible default: the complete local ZIP is created before it is published to SMB. `REMOTE_ONLY` streams ZIP creation directly to SMB and requires `backup.verification = "SHA256"`, enabled managed ownership, and one valid effective owner ID. Remote retention remains optional. `backup.delete_local_after_upload` has no effect in `REMOTE_ONLY`, because the mode never creates an assigned local ZIP; the addon reports this if the option is enabled.
+
+`ownership.owner_id` is the preferred stable owner ID. When it is empty, `retention.owner_id` is the legacy fallback. Existing installations with `retention.enabled = true` and only `retention.owner_id` continue to register ownership and apply retention. If both IDs are set while ownership is active, they must canonicalize to the same owner. Changing an owner ID does not migrate or adopt existing ownership records; keep it stable for the archive namespace.
+
+The ownership record format has not changed, so existing managed records from v0.1.x through v0.3.x require no metadata migration. Existing archives remain subject to current ZIP validation and extraction limits; older archives that exceed those limits may not be recoverable through the addon's tools.
+
+Local archive deletion defaults to `false`. In `LOCAL_FIRST`, when enabled, the addon removes only the newly created local ZIP after SHA-256 verified publication, confirmed ownership registration, successful storage closure and current-backup safety checks. If both ownership and retention are disabled, the remote archive remains unmanaged and the local ZIP is kept with a warning; enable ownership to allow safe deletion without enabling automatic retention. This is an intentional safety change from v0.3.x. Disabling retention does not remove existing ownership metadata or delete older remote archives.
+
+The following mode settings are combined with the `[smb]` and `[connection]` sections above. The first is also the default when `backup.creation_mode` is omitted.
+
+**Ordinary local-first backup; keep the local archive, do not register ownership or prune remote backups:**
+
+```toml
+[backup]
+creation_mode = "LOCAL_FIRST"
+verification = "SHA256"
+delete_local_after_upload = false
+
+[ownership]
+enabled = false
+owner_id = ""
+
+[retention]
+enabled = false
+owner_id = ""
+max_backups = 20
+max_age_days = 0
+max_total_size_gib = 0
+```
+
+**Managed local-first backup without automatic remote retention:**
+
+```toml
 [backup]
 creation_mode = "LOCAL_FIRST"
 verification = "SHA256"
@@ -56,24 +95,74 @@ owner_id = "survival"
 [retention]
 enabled = false
 owner_id = ""
+max_backups = 0
+max_age_days = 0
+max_total_size_gib = 0
+```
+
+**Managed local-first backup with safe local deletion and no remote retention:**
+
+```toml
+[backup]
+creation_mode = "LOCAL_FIRST"
+verification = "SHA256"
+delete_local_after_upload = true
+
+[ownership]
+enabled = true
+owner_id = "survival"
+
+[retention]
+enabled = false
+owner_id = ""
+max_backups = 0
+max_age_days = 0
+max_total_size_gib = 0
+```
+
+**Remote-only backup without automatic remote retention:**
+
+```toml
+[backup]
+creation_mode = "REMOTE_ONLY"
+verification = "SHA256"
+delete_local_after_upload = false
+
+[ownership]
+enabled = true
+owner_id = "survival"
+
+[retention]
+enabled = false
+owner_id = ""
+max_backups = 0
+max_age_days = 0
+max_total_size_gib = 0
+```
+
+**Remote-only backup with automatic remote retention:**
+
+```toml
+[backup]
+creation_mode = "REMOTE_ONLY"
+verification = "SHA256"
+delete_local_after_upload = false
+
+[ownership]
+enabled = true
+owner_id = "survival"
+
+[retention]
+enabled = true
+owner_id = ""
 max_backups = 20
 max_age_days = 0
 max_total_size_gib = 0
 ```
 
-Set the `FTB_SMB_PASSWORD` environment variable on the server to use it; a non-empty environment value takes precedence over `password`. If it is unset or empty, the configured password is used. Set `password_env = ""` to disable environment lookup. Direct passwords are stored in plaintext in this server-local file, so limit file access. Resolved environment values are not written back to disk, and credentials are not synchronized to clients. The addon configuration is excluded from backup manifests.
-
-SHA-256 verification is the default. Managed ownership registration requires SHA-256 verification; active retention also requires SHA-256 and at least one enabled retention limit. Ownership is independent from retention: `ownership.enabled = true` registers backups so inventory, verification, downloads and missing-local-archive restoration can use them, while `retention.enabled = false` leaves older remote archives untouched.
-
-`backup.creation_mode` selects how FTBBackupsSMB creates the archive. `LOCAL_FIRST` is the backward-compatible default: FTB's normal local ZIP is created before it is published to SMB. `REMOTE_ONLY` streams ZIP creation directly to SMB and requires `backup.verification = "SHA256"`, enabled managed ownership, and one valid effective owner ID. Remote retention remains optional. `backup.delete_local_after_upload` has no effect in `REMOTE_ONLY`, because the mode never creates an assigned local ZIP; the addon reports this if the option is enabled.
-
-`ownership.owner_id` is the preferred stable owner ID. When it is empty, `retention.owner_id` is the legacy fallback. Existing installations with `retention.enabled = true` and only `retention.owner_id` continue to register ownership and apply retention. If both IDs are set while ownership is active, they must canonicalize to the same owner. Changing an owner ID does not migrate or adopt existing ownership records; keep it stable for the archive namespace.
-
-Local archive deletion defaults to `false`. In `LOCAL_FIRST`, when enabled, the addon removes only the newly created local ZIP after SHA-256 verified publication, confirmed ownership registration, successful storage closure and current-backup safety checks. If both ownership and retention are disabled, the remote archive remains unmanaged and the local ZIP is kept with a warning; enable ownership to allow safe deletion without enabling automatic retention. This is an intentional safety change from v0.3.x. Disabling retention does not remove existing ownership metadata or delete older remote archives.
-
 In `REMOTE_ONLY`, no complete local ZIP or archive-sized local temporary file is created by the addon. Files are read and compressed as they stream to an operation-owned remote staging archive, which is verified and finalized before ownership registration. The mode still needs ordinary local storage for Minecraft, source files, FTB's own operation and temporary filesystem requirements; it does not eliminate every local disk-space requirement. FTB performs its own local cleanup and retention processing before invoking the archival plugin, and the addon cannot bypass those upstream steps. FTB index persistence occurs after the callback and is not guaranteed by callback success.
 
-New archives use the same recovery-compatible limits as the addon's ZIP validator and extractor: at most 1,000,000 actual ZIP entries, 100 GiB of uncompressed data per file, and 500 GiB of total uncompressed file data. Explicit directory entries count; implicit parent directories do not. File and total limits are checked against bytes actually read while streaming, independently of the compressed ZIP size. Remote-only creation and local-first creation fail if a limit is exceeded; remote-only staging is cleaned where possible, and no finalized archive, ownership record or retention operation is created by that attempt. Existing remote archives are left untouched. A local-first archive that cannot be created within the limits is not finalized or published; when replicating an already-created local archive, validation failure preserves that local source.
+New archives use the same recovery-compatible limits as the addon's ZIP validator and extractor: at most 1,000,000 actual ZIP entries, 100 GiB of uncompressed data per file, and 500 GiB of total uncompressed file data. Explicit directory entries count; implicit parent directories do not. File and total limits are checked against bytes actually read while streaming, independently of the compressed ZIP size. Both FTB creation modes enforce these limits. Generic ZIP creation also applies these defaults unless its caller supplies explicit alternative limits. Remote-only creation fails before final publication on a limit violation, cleans its operation-owned staging where possible, and does not register ownership or invoke retention. Existing remote archives are left untouched. A local-first archive that cannot be created within the limits is not finalized or published; when replicating an already-created local archive, validation failure preserves that local source.
 
 SHA-256 confirms the streamed remote bytes match the completed ZIP output; it does not independently validate ZIP structure or Minecraft loadability. Matching these creation limits makes new archives compatible with the addon's own entry-count and uncompressed-size checks, but does not guarantee sufficient local restoration disk space, destination-filesystem compatibility, a consistent snapshot if source files change during backup, or a loadable world. It also does not provide transactional restoration or activation.
 
@@ -130,7 +219,7 @@ This uses FTB's existing overlay extraction: archive files may overwrite destina
 
 ### Standalone recovery distribution
 
-The release includes `ftbbackupssmb-recovery-0.3.0.zip`, a separate Java 21+ application. It does not require Minecraft, NeoForge or FTB Backups 3. Extract the entire ZIP and preserve its `bin/` and `lib/` layout; do not put it in `mods/`. Run the generated launcher from a working directory containing `config/ftbbackupssmb.toml`, or select another configuration with `--config <path>`. The default path is relative to the process working directory.
+The release includes `ftbbackupssmb-recovery-0.4.0.zip`, a separate Java 21+ application. It does not require Minecraft, NeoForge or FTB Backups 3. Extract the entire ZIP and preserve its `bin/` and `lib/` layout; do not put it in `mods/`. Run the generated launcher from a working directory containing `config/ftbbackupssmb.toml`, or select another configuration with `--config <path>`. The default path is relative to the process working directory.
 
 Windows examples:
 
@@ -193,6 +282,8 @@ FTB's graphical restoration screen uses its local backup index; an arbitrary man
 ## Remote retention and operational limits
 
 Remote retention is disabled by default and independent of FTB's local retention. When enabled, it manages only archives registered under the configured owner in the selected remote directory. Existing unmanaged archives are not adopted. The current backup and newest managed backup are protected; count, age and combined-size limits are not strict SMB share quotas.
+
+Remote pruning does not modify FTB's local backup index. An index entry can therefore remain after remote retention removes its archive; exact remote lookup reports that archive as missing. Callback success also does not guarantee durable FTB index persistence.
 
 Use a distinct owner ID and disjoint archive names for each server sharing a directory; a separate remote directory per Minecraft server is preferable. Multiple server processes managing the same archive namespace concurrently are unsupported. SMB path verification followed by deletion is not atomic.
 

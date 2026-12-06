@@ -30,6 +30,7 @@ import java.util.Optional;
 import static org.junit.jupiter.api.Assertions.*;
 
 class RecoveryCliTest {
+    static final String TEST_VERSION = System.getProperty("ftbbackupssmb.test.version", "test-version");
     @TempDir Path temp;
 
     @Test void noArgumentsDisplaysImplementedHelpAndHelpVersionDoNotNeedConfig() {
@@ -45,7 +46,7 @@ class RecoveryCliTest {
         assertEquals(0, run("--config", missing.toString(), "--help").code);
         CliOutput version = run("--version", "--config", missing.toString());
         assertEquals(0, version.code);
-        assertTrue(version.stdout.contains("0.3.0-SNAPSHOT"));
+        assertTrue(version.stdout.contains(TEST_VERSION));
     }
 
     @Test void parserUsesDefaultAndExplicitConfigPaths() throws Exception {
@@ -247,7 +248,7 @@ class RecoveryCliTest {
         PrintStream out = new PrintStream(stdout, true, StandardCharsets.UTF_8);
         PrintStream err = new PrintStream(stderr, true, StandardCharsets.UTF_8);
         return new CliHarness(stdout, stderr,
-                new RecoveryCli(out, err, "0.3.0-SNAPSHOT", temp, new RecoveryConfigurationLoader(), env, factory));
+                new RecoveryCli(out, err, TEST_VERSION, temp, new RecoveryConfigurationLoader(), env, factory));
     }
 
     private CliOutput execute(CliHarness cli, String... args) {

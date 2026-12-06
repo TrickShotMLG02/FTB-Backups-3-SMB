@@ -39,7 +39,10 @@ dependencies {
     add("integrationTestRuntimeOnly", libs.slf4j.simple)
 }
 
-tasks.test { useJUnitPlatform() }
+tasks.test {
+    useJUnitPlatform()
+    systemProperty("ftbbackupssmb.test.version", project.version.toString())
+}
 
 tasks.register<Test>("integrationTest") {
     dependsOn(tasks.named("installDist"))

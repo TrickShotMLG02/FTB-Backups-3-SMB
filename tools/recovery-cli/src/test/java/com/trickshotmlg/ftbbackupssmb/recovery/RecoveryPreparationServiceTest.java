@@ -199,7 +199,7 @@ class RecoveryPreparationServiceTest {
         remote.put("world.zip", zip);
         register(remote, "world.zip", zip);
         Path output = Files.createDirectory(temp.resolve("space"));
-        RecoveryPreparationService noSpace = new RecoveryPreparationService(factory(remote), "0.3.0-SNAPSHOT",
+        RecoveryPreparationService noSpace = new RecoveryPreparationService(factory(remote), RecoveryCliTest.TEST_VERSION,
                 Clock.fixed(Instant.EPOCH, ZoneOffset.UTC), ignored -> 0L, defaultExtractor());
         var spaceFailure = assertThrows(RecoveryPreparationService.PreparationException.class,
                 () -> noSpace.prepare("world.zip", output, Optional.empty()));
@@ -249,7 +249,7 @@ class RecoveryPreparationServiceTest {
 
     private RecoveryPreparationService service(RecoveryCliTest.InMemoryStorage storage,
                                                RecoveryPreparationService.ArchiveExtractor extractor) {
-        return new RecoveryPreparationService(factory(storage), "0.3.0-SNAPSHOT", Clock.fixed(
+        return new RecoveryPreparationService(factory(storage), RecoveryCliTest.TEST_VERSION, Clock.fixed(
                 Instant.parse("2026-01-02T03:04:05Z"), ZoneOffset.UTC), ignored -> 1_000_000_000L, extractor);
     }
 
