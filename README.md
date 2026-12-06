@@ -58,7 +58,7 @@ max_total_size_gib = 0
 
 Set the `FTB_SMB_PASSWORD` environment variable on the server to use it; a non-empty environment value takes precedence over `password`. If it is unset or empty, the configured password is used. Set `password_env = ""` to disable environment lookup. Direct passwords are stored in plaintext in this server-local file, so limit file access. Resolved environment values are not written back to disk, and credentials are not synchronized to clients. The addon configuration is excluded from backup manifests.
 
-SHA-256 verification is the default. Local archive deletion and remote retention both require SHA-256 verification. Local deletion defaults to `false`; when enabled it removes only the newly created local ZIP after successful remote publication and current-archive integrity verification. FTB creates a temporary local ZIP before publication, so allow enough local disk space for the archive.
+SHA-256 verification is the default. Local archive deletion and remote retention both require SHA-256 verification. Local deletion defaults to `false`; when enabled it removes only the newly created local ZIP after successful remote publication and current-archive integrity verification. When retention is enabled, ownership registration must also succeed and be confirmed before local deletion proceeds. With retention disabled, ownership registration remains intentionally disabled for compatibility, so enabling local deletion can leave an unmanaged remote archive without its local recovery fallback. FTB creates a temporary local ZIP before publication, so allow enough local disk space for the archive.
 
 ## Administrator commands
 
@@ -111,7 +111,7 @@ This uses FTB's existing overlay extraction: archive files may overwrite destina
 
 ### Standalone recovery distribution
 
-The release includes `ftbbackupssmb-recovery-0.3.0.zip`, a separate Java 21+ application. It does not require Minecraft, NeoForge or FTB Backups 3. Extract the entire ZIP and preserve its `bin/` and `lib/` layout; do not put it in `mods/`. Run the generated launcher from a working directory containing `config/ftbbackupssmb.toml`, or select another configuration with `--config <path>`. The default path is relative to the process working directory.
+The release includes `ftbbackupssmb-recovery-0.3.1.zip`, a separate Java 21+ application. It does not require Minecraft, NeoForge or FTB Backups 3. Extract the entire ZIP and preserve its `bin/` and `lib/` layout; do not put it in `mods/`. Run the generated launcher from a working directory containing `config/ftbbackupssmb.toml`, or select another configuration with `--config <path>`. The default path is relative to the process working directory.
 
 Windows examples:
 
