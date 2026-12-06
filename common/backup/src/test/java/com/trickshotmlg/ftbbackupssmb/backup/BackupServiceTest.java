@@ -79,6 +79,41 @@ class BackupServiceTest {
         assertFalse(storage.exists(RemotePath.of("source-failure.zip")));
         assertTrue(storage.files().stream().noneMatch(name->name.endsWith(".part")));
     }
+    @Test void streamedLimitViolationDoesNotPublishAndCleansOnlyItsOwnStage() throws Exception {
+        TestStorage storage=new TestStorage(temp.resolve("limit-violation"));
+        RemotePath existing=RemotePath.of("prior.zip"),unrelatedStage=RemotePath.of("unrelated.part");
+        storage.write(existing,"previous archive".getBytes());storage.write(unrelatedStage,"unrelated stage".getBytes());
+        Path tooLarge=Files.write(temp.resolve("too-large-source"),new byte[5]);
+        ArchiveManifest manifest=ArchiveManifest.of(List.of(ArchiveEntry.file(tooLarge,"world/data.bin")));
+        IOException failure=assertThrows(IOException.class,()->new BackupService(storage).create(manifest,RemotePath.of("limited.zip"),
+                new BackupOptions(6,VerificationPolicy.SHA256,new ExtractionLimits(1,4,10)),null));
+        assertTrue(failure.getMessage().contains("entry uncompressed byte limit"));
+        assertFalse(storage.exists(RemotePath.of("limited.zip")));
+        assertArrayEquals("previous archive".getBytes(),storage.content(existing));
+        assertArrayEquals("unrelated stage".getBytes(),storage.content(unrelatedStage));
+        assertEquals(List.of("prior.zip","unrelated.part"),storage.files().stream().sorted().toList());
+    }
+
+    @Test void excessiveManifestIsRejectedBeforeRemoteNamespaceCreation() throws Exception {
+        TestStorage storage=new TestStorage(temp.resolve("entry-limit-preflight"));
+        Path one=Files.writeString(temp.resolve("entry-one"),"1"),two=Files.writeString(temp.resolve("entry-two"),"2");
+        ArchiveManifest manifest=ArchiveManifest.of(List.of(ArchiveEntry.file(one,"one"),ArchiveEntry.file(two,"two")));
+        assertThrows(IOException.class,()->new BackupService(storage).create(manifest,RemotePath.of("new/backup.zip"),
+                new BackupOptions(6,VerificationPolicy.SHA256,new ExtractionLimits(1,10,10)),null));
+        assertFalse(Files.exists(storage.root.resolve("new")),"entry count is rejected before remote directories or staging are created");
+        assertTrue(storage.files().isEmpty());
+    }
+
+    @Test void cleanupFailureIsSuppressedOnPrimaryArchiveLimitViolation() throws Exception {
+        TestStorage storage=new TestStorage(temp.resolve("limit-cleanup-failure"));storage.failDelete=true;
+        Path source=Files.write(temp.resolve("limit-cleanup-source"),new byte[5]);
+        IOException failure=assertThrows(IOException.class,()->new BackupService(storage).create(
+                ArchiveManifest.of(List.of(ArchiveEntry.file(source,"large.bin"))),RemotePath.of("limit-cleanup.zip"),
+                new BackupOptions(6,VerificationPolicy.SHA256,new ExtractionLimits(1,4,10)),null));
+        assertTrue(failure.getMessage().contains("entry uncompressed byte limit"));
+        assertTrue(failure.getSuppressed().length>0);
+        assertFalse(storage.exists(RemotePath.of("limit-cleanup.zip")));
+    }
     @Test void interruptedRemoteWriteRestoresInterruptStatusAndCleansTemporaryArchive() throws Exception {
         TestStorage storage=new TestStorage(temp.resolve("interrupted-write"));storage.interruptOnWrite=true;
         try {

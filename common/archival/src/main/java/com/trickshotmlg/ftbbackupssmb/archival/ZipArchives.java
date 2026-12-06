@@ -15,31 +15,85 @@ public final class ZipArchives {
 
     /** Writes a finalized UTF-8 ZIP to {@code output}; source links are rejected and streams are not closed. */
     public static ArchiveResult create(ArchiveManifest manifest,OutputStream output,int compressionLevel,Consumer<ArchiveProgress> progress) throws IOException {
-        Objects.requireNonNull(manifest); Objects.requireNonNull(output);
+        return create(manifest,output,compressionLevel,ExtractionLimits.defaults(),progress);
+    }
+
+    /** Writes a ZIP while enforcing the same actual-entry and uncompressed-byte limits as recovery. */
+    public static ArchiveResult create(ArchiveManifest manifest,OutputStream output,int compressionLevel,
+                                       ExtractionLimits limits,Consumer<ArchiveProgress> progress) throws IOException {
+        Objects.requireNonNull(manifest); Objects.requireNonNull(output); Objects.requireNonNull(limits);
+        validateCreationManifest(manifest,limits);
         if(compressionLevel<Deflater.DEFAULT_COMPRESSION || compressionLevel>Deflater.BEST_COMPRESSION)throw new IllegalArgumentException("Compression level must be -1 or between 0 and 9");
-        CountingOutputStream counted=new CountingOutputStream(output); ZipOutputStream zip=new ZipOutputStream(counted); zip.setLevel(compressionLevel);
-        long files=0,dirs=0,bytes=0,processed=0; long total=0;
-        for(ArchiveEntry e:manifest.entries()) if(e.type()==ArchiveEntry.Type.FILE) try{total=Math.addExact(total,Files.size(e.source()));}catch(IOException ignored){ }
+        CountingOutputStream counted=new CountingOutputStream(output);
+        long files=0,dirs=0,bytes=0; long total=estimateTotalBytes(manifest);
         byte[] buffer=new byte[BUFFER];
-        for(ArchiveEntry e:manifest.entries()) {
-            if(Files.isSymbolicLink(e.source()))throw new IOException("Symbolic link source is not archived: "+e.source());
-            BasicFileAttributes attrs=Files.readAttributes(e.source(),BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
-            if(e.type()==ArchiveEntry.Type.FILE&&!attrs.isRegularFile())throw new IOException("Archive source is not a regular file: "+e.source());
-            if(e.type()==ArchiveEntry.Type.DIRECTORY&&!attrs.isDirectory())throw new IOException("Archive source is not a directory: "+e.source());
-            String name=e.name().replace('\\','/')+(e.type()==ArchiveEntry.Type.DIRECTORY?"/":"");
-            ZipEntry ze=new ZipEntry(name); ze.setTime(attrs.lastModifiedTime().toMillis()); zip.putNextEntry(ze);
-            if(e.type()==ArchiveEntry.Type.FILE) {
-                try(InputStream in=Files.newInputStream(e.source(),LinkOption.NOFOLLOW_LINKS)){int n;while((n=in.read(buffer))!=-1){zip.write(buffer,0,n);bytes=Math.addExact(bytes,n);processed=Math.addExact(processed,n);}}
-                files++;
-            } else dirs++;
-            zip.closeEntry(); notify(progress,new ArchiveProgress(name,files+dirs,manifest.entries().size(),processed,total));
+        try(ZipOutputStream zip=new ZipOutputStream(new NonClosingOutputStream(counted))) {
+            zip.setLevel(compressionLevel);
+            for(ArchiveEntry e:manifest.entries()) {
+                if(Files.isSymbolicLink(e.source()))throw new IOException("Symbolic link source is not archived: "+e.source());
+                BasicFileAttributes attrs=Files.readAttributes(e.source(),BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
+                if(e.type()==ArchiveEntry.Type.FILE&&!attrs.isRegularFile())throw new IOException("Archive source is not a regular file: "+e.source());
+                if(e.type()==ArchiveEntry.Type.DIRECTORY&&!attrs.isDirectory())throw new IOException("Archive source is not a directory: "+e.source());
+                String name=e.name().replace('\\','/')+(e.type()==ArchiveEntry.Type.DIRECTORY?"/":"");
+                ZipEntry ze=new ZipEntry(name); ze.setTime(attrs.lastModifiedTime().toMillis()); zip.putNextEntry(ze);
+                if(e.type()==ArchiveEntry.Type.FILE) {
+                    long entryBytes=0;
+                    try(InputStream in=Files.newInputStream(e.source(),LinkOption.NOFOLLOW_LINKS)) {
+                        int n;
+                        while((n=in.read(buffer))!=-1) {
+                            if(exceedsLimit(entryBytes,n,limits.maxEntryBytes()))
+                                throw new ArchiveLimitException("Archive entry uncompressed byte limit exceeded (maximum "+limits.maxEntryBytes()+" bytes)");
+                            if(exceedsLimit(bytes,n,limits.maxTotalBytes()))
+                                throw new ArchiveLimitException("Archive total uncompressed byte limit exceeded (maximum "+limits.maxTotalBytes()+" bytes)");
+                            zip.write(buffer,0,n);
+                            entryBytes+=n;
+                            bytes+=n;
+                        }
+                    }
+                    files++;
+                } else dirs++;
+                zip.closeEntry(); notify(progress,new ArchiveProgress(name,files+dirs,manifest.entries().size(),bytes,total));
+                }
+            zip.finish(); zip.flush();
         }
-        zip.finish(); zip.flush();
         return new ArchiveResult(files,dirs,bytes,counted.count);
     }
 
     public static ArchiveResult create(ArchiveManifest manifest,Path archive,int level,Consumer<ArchiveProgress> progress) throws IOException {
-        try(OutputStream out=Files.newOutputStream(archive,StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE)){return create(manifest,out,level,progress);}
+        return create(manifest,archive,level,ExtractionLimits.defaults(),progress);
+    }
+
+    public static ArchiveResult create(ArchiveManifest manifest,Path archive,int level,ExtractionLimits limits,
+                                       Consumer<ArchiveProgress> progress) throws IOException {
+        validateCreationManifest(manifest,limits);
+        try(OutputStream out=Files.newOutputStream(archive,StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE)){
+            return create(manifest,out,level,limits,progress);
+        }
+    }
+
+    /** Rejects an over-count manifest before a caller creates archive staging. */
+    public static void validateCreationManifest(ArchiveManifest manifest,ExtractionLimits limits) throws IOException {
+        Objects.requireNonNull(manifest); Objects.requireNonNull(limits);
+        if(manifest.entries().size()>limits.maxEntries())
+            throw new ArchiveLimitException("Archive entry limit exceeded (maximum "+limits.maxEntries()+" ZIP entries)");
+    }
+
+    static boolean exceedsLimit(long current,long increment,long maximum) {
+        return current<0 || increment<0 || current>maximum || increment>maximum-current;
+    }
+
+    private static long estimateTotalBytes(ArchiveManifest manifest) {
+        long total=0;
+        for(ArchiveEntry entry:manifest.entries()) if(entry.type()==ArchiveEntry.Type.FILE) {
+            try {
+                long size=Files.size(entry.source());
+                if(size<0 || exceedsLimit(total,size,Long.MAX_VALUE)) return -1;
+                total+=size;
+            } catch(IOException | SecurityException ignored) {
+                return -1;
+            }
+        }
+        return total;
     }
 
     /**
@@ -156,6 +210,12 @@ public final class ZipArchives {
         for(Path part:abs){current=current.resolve(part);if(Files.exists(current,LinkOption.NOFOLLOW_LINKS)){if(Files.isSymbolicLink(current)||!Files.isDirectory(current,LinkOption.NOFOLLOW_LINKS))throw new IOException("Unsafe extraction directory: "+current);}else Files.createDirectory(current);}
     }
     private static void notify(Consumer<ArchiveProgress> listener,ArchiveProgress progress){if(listener!=null)listener.accept(progress);}
-    private static final class CountingOutputStream extends FilterOutputStream { long count; CountingOutputStream(OutputStream out){super(out);} public void write(int b)throws IOException{out.write(b);count++;} public void write(byte[] b,int off,int len)throws IOException{out.write(b,off,len);count+=len;} }
+    private static final class CountingOutputStream extends FilterOutputStream {
+        long count;
+        CountingOutputStream(OutputStream out){super(out);}
+        public void write(int b)throws IOException{long next=Math.addExact(count,1);out.write(b);count=next;}
+        public void write(byte[] b,int off,int len)throws IOException{long next=Math.addExact(count,len);out.write(b,off,len);count=next;}
+    }
+    private static final class NonClosingOutputStream extends FilterOutputStream { NonClosingOutputStream(OutputStream out){super(out);} public void close(){} }
     private static final class NonClosingInputStream extends FilterInputStream { NonClosingInputStream(InputStream in){super(in);} public void close(){} }
 }

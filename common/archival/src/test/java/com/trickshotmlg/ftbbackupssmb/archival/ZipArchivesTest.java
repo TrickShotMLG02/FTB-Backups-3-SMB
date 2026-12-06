@@ -39,6 +39,75 @@ class ZipArchivesTest {
         ArchiveResult result=ZipArchives.create(ArchiveManifest.of(List.of(ArchiveEntry.file(file,"file"))),archive,Deflater.NO_COMPRESSION,null);
         assertEquals(Files.size(archive),result.archiveBytes()); assertThrows(FileAlreadyExistsException.class,()->ZipArchives.create(ArchiveManifest.empty(),archive,6,null));
     }
+    @Test void creationAndRecoveryShareEntryAndUncompressedByteBoundaries() throws Exception {
+        Path root=Files.createDirectory(temp.resolve("bounded-source"));
+        Path directory=Files.createDirectory(root.resolve("empty-directory"));
+        Path four=Files.write(root.resolve("four.bin"),new byte[]{1,2,3,4});
+        Path two=Files.write(root.resolve("two.bin"),new byte[]{5,6});
+        Path empty=Files.createFile(root.resolve("empty.bin"));
+        ArchiveManifest manifest=ArchiveManifest.of(List.of(
+                ArchiveEntry.directory(directory,"world/empty-directory"),
+                ArchiveEntry.file(four,"world/four.bin"),
+                ArchiveEntry.file(two,"world/two.bin"),
+                ArchiveEntry.file(empty,"world/empty.bin")));
+        ExtractionLimits exact=new ExtractionLimits(4,4,6);
+        ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+        ArchiveResult created=ZipArchives.create(manifest,bytes,6,exact,null);
+        assertEquals(6,created.uncompressedBytes());
+        Path archive=Files.write(temp.resolve("bounded.zip"),bytes.toByteArray());
+        assertEquals(4,ZipArchives.validate(archive,exact).files()+ZipArchives.validate(archive,exact).directories());
+        Path extracted=temp.resolve("bounded-extracted");
+        ZipArchives.extract(archive,extracted,false,exact,null);
+        assertArrayEquals(Files.readAllBytes(four),Files.readAllBytes(extracted.resolve("world/four.bin")));
+        assertArrayEquals(Files.readAllBytes(two),Files.readAllBytes(extracted.resolve("world/two.bin")));
+        assertEquals(0,Files.size(extracted.resolve("world/empty.bin")));
+        assertTrue(Files.isDirectory(extracted.resolve("world/empty-directory")));
+
+        ArchiveManifest below=ArchiveManifest.of(List.of(ArchiveEntry.file(two,"below.bin"),ArchiveEntry.file(empty,"empty.bin")));
+        assertEquals(2,ZipArchives.create(below,new ByteArrayOutputStream(),6,new ExtractionLimits(4,4,6),null).files());
+        assertDoesNotThrow(()->ZipArchives.create(manifest,new ByteArrayOutputStream(),6,new ExtractionLimits(5,5,7),null),
+                "the same manifest also sits below the entry, per-file and total byte maxima");
+
+        assertThrows(IOException.class,()->ZipArchives.create(manifest,new ByteArrayOutputStream(),6,new ExtractionLimits(3,4,6),null));
+        assertThrows(IOException.class,()->ZipArchives.create(manifest,new ByteArrayOutputStream(),6,new ExtractionLimits(4,3,6),null));
+        assertThrows(IOException.class,()->ZipArchives.create(manifest,new ByteArrayOutputStream(),6,new ExtractionLimits(4,4,5),null));
+        assertThrows(IOException.class,()->ZipArchives.validate(archive,new ExtractionLimits(3,4,6)));
+        assertThrows(IOException.class,()->ZipArchives.validate(archive,new ExtractionLimits(4,3,6)));
+        assertThrows(IOException.class,()->ZipArchives.validate(archive,new ExtractionLimits(4,4,5)));
+    }
+
+    @Test void actualStreamedBytesAreAuthoritativeWhenSourceGrowsAfterProgress() throws Exception {
+        Path first=Files.writeString(temp.resolve("first.bin"),"ok");
+        Path second=Files.writeString(temp.resolve("second.bin"),"x");
+        ArchiveManifest manifest=ArchiveManifest.of(List.of(ArchiveEntry.file(first,"first.bin"),ArchiveEntry.file(second,"second.bin")));
+        ByteArrayOutputStream output=new ByteArrayOutputStream();
+        IOException failure=assertThrows(IOException.class,()->ZipArchives.create(manifest,output,6,
+                new ExtractionLimits(2,4,20),progress->{if(progress.entriesProcessed()==1)try{Files.writeString(second,"oversized");}catch(IOException e){throw new UncheckedIOException(e);}}));
+        assertTrue(failure.getMessage().contains("entry uncompressed byte limit"));
+        assertTrue(output.size()>0,"failure may leave a partial stream for the caller to discard");
+    }
+
+    @Test void totalLimitCountsActualFileBytesAndRejectsOverflowSafely() throws Exception {
+        Path first=Files.write(temp.resolve("total-first"),new byte[3]);
+        Path second=Files.write(temp.resolve("total-second"),new byte[3]);
+        ArchiveManifest manifest=ArchiveManifest.of(List.of(ArchiveEntry.file(first,"a"),ArchiveEntry.file(second,"b")));
+        assertDoesNotThrow(()->ZipArchives.create(manifest,new ByteArrayOutputStream(),6,new ExtractionLimits(2,3,6),null));
+        IOException failure=assertThrows(IOException.class,()->ZipArchives.create(manifest,new ByteArrayOutputStream(),6,new ExtractionLimits(2,3,5),null));
+        assertTrue(failure.getMessage().contains("total uncompressed byte limit"));
+        assertFalse(ZipArchives.exceedsLimit(Long.MAX_VALUE-1,1,Long.MAX_VALUE));
+        assertTrue(ZipArchives.exceedsLimit(Long.MAX_VALUE-1,2,Long.MAX_VALUE));
+        assertTrue(ZipArchives.exceedsLimit(-1,1,Long.MAX_VALUE));
+    }
+
+    @Test void writerNormalizesBackslashPathsToRecoveryCompatibleZipNames() throws Exception {
+        Path source=Files.writeString(temp.resolve("path-source"),"compatible");
+        ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+        ZipArchives.create(ArchiveManifest.of(List.of(ArchiveEntry.file(source,"nested\\data.bin"))),bytes,6,null);
+        Path archive=Files.write(temp.resolve("path-compatible.zip"),bytes.toByteArray());
+        assertEquals(1,ZipArchives.validate(archive,ExtractionLimits.defaults()).files());
+        Path destination=temp.resolve("path-compatible");ZipArchives.extract(archive,destination,false,ExtractionLimits.defaults(),null);
+        assertEquals("compatible",Files.readString(destination.resolve("nested/data.bin")));
+    }
     @Test void extractionHonorsOverwriteAndPreservesDestinationOnBadArchive() throws Exception {
         Path file=Files.writeString(temp.resolve("input"),"new");ByteArrayOutputStream bytes=new ByteArrayOutputStream();ZipArchives.create(ArchiveManifest.of(List.of(ArchiveEntry.file(file,"value"))),bytes,6,null);
         Path dest=Files.createDirectory(temp.resolve("dest")), existing=Files.writeString(dest.resolve("value"),"old");

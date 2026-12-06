@@ -37,6 +37,8 @@ public final class BackupService {
      */
     public BackupResult create(ArchiveManifest manifest,RemotePath destination,BackupOptions options,Consumer<BackupProgress> progress)throws IOException {
         Objects.requireNonNull(manifest);Objects.requireNonNull(options);validateDestination(destination);
+        // Reject an excessive explicit ZIP manifest before creating a remote namespace or staging file.
+        ZipArchives.validateCreationManifest(manifest,options.validationLimits());
         RemotePath parent=parent(destination);storage.createDirectories(parent);
         if(storage.exists(destination))throw new StorageException(StorageException.Kind.ALREADY_EXISTS,"Backup destination already exists",null);
         RemotePath temporary=temporary(destination); MessageDigest digest=digest(); ArchiveResult archiveResult=null; boolean opened=false,published=false; Exception primary=null;
@@ -56,7 +58,8 @@ public final class BackupService {
             }
             try(OutputStream remote=openedStream) {
                 OutputStream checked=options.verification()==VerificationPolicy.SHA256?new DigestOutputStream(remote,digest):remote;
-                archiveResult=ZipArchives.create(manifest,checked,options.compressionLevel(),p->notify(progress,new BackupProgress(BackupProgress.Stage.ARCHIVING,p,p.bytesProcessed(),p.bytesTotal())));
+                archiveResult=ZipArchives.create(manifest,checked,options.compressionLevel(),options.validationLimits(),
+                        p->notify(progress,new BackupProgress(BackupProgress.Stage.ARCHIVING,p,p.bytesProcessed(),p.bytesTotal())));
             }
             String checksum=options.verification()==VerificationPolicy.SHA256?hex(digest.digest()):null;
             verifyRemote(temporary,archiveResult.archiveBytes(),options.verification(),checksum,progress);
