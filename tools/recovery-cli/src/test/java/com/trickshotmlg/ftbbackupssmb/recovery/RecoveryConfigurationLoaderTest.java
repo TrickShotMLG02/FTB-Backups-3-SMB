@@ -1,6 +1,7 @@
 package com.trickshotmlg.ftbbackupssmb.recovery;
 
 import com.trickshotmlg.ftbbackupssmb.backup.VerificationPolicy;
+import com.trickshotmlg.ftbbackupssmb.integration.BackupCreationMode;
 import com.trickshotmlg.ftbbackupssmb.integration.SmbAddonSettings;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -35,6 +36,7 @@ class RecoveryConfigurationLoaderTest {
                 [backup]
                 verification = "SHA256"
                 delete_local_after_upload = true
+                creation_mode = ["ignored by read-only recovery commands"]
 
                 [ownership]
                 enabled = "intentionally ignored for read operations"
@@ -65,6 +67,7 @@ class RecoveryConfigurationLoaderTest {
         assertTrue(settings.requireEncryption());
         assertEquals(VerificationPolicy.SHA256, settings.verification());
         assertTrue(settings.deleteLocalAfterUpload());
+        assertEquals(BackupCreationMode.LOCAL_FIRST, settings.creationMode());
         assertFalse(settings.retentionEnabled());
         assertFalse(settings.effectiveOwnershipEnabled(), "read-only recovery configuration does not activate creation settings");
     }

@@ -9,6 +9,7 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.DockerImageName;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.*;
@@ -123,6 +124,139 @@ class SambaWorkflowRetentionTest {
         workflow.restoreArchive(local, destination, null);
         assertEquals("managed local-deletion recovery", Files.readString(destination.resolve("world/marker.txt")));
         assertFalse(Files.exists(local), "restore preparation must not recreate the deleted FTB archive");
+    }
+
+    @Test void remoteOnlyWithoutRetentionKeepsManagedBackupsVerifiableAndRestorable() throws Exception {
+        String remoteDirectory = "remote-only-no-retention-" + UUID.randomUUID();
+        var settings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE, remoteDirectory, "", USER, "", PASSWORD,
+                5, 20, false, false, VerificationPolicy.SHA256, false, true, "remote-only-owner", false, "", 0, 0, 0,
+                BackupCreationMode.REMOTE_ONLY);
+        SmbArchivalWorkflow workflow = new SmbArchivalWorkflow(() -> settings, ignored -> null, SmbStorage::new);
+        Path firstSource = Files.writeString(temp.resolve("remote-only-first.txt"), "first remote-only backup");
+        Path secondSource = Files.writeString(temp.resolve("remote-only-second.txt"), "second remote-only backup");
+        Path assigned = Files.createDirectories(temp.resolve("remote-only-assigned"));
+        Path first = assigned.resolve("first.zip"), second = assigned.resolve("second.zip");
+
+        long firstBytes = workflow.createArchive(first, Map.of(firstSource, "world/first.txt"), 4, null, null);
+        long secondBytes = workflow.createArchive(second, Map.of(secondSource, "world/second.txt"), 7, null, null);
+
+        assertFalse(Files.exists(first));
+        assertFalse(Files.exists(second));
+        try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null))) {
+            assertTrue(storage.exists(RemotePath.of("first.zip")));
+            assertTrue(storage.exists(RemotePath.of("second.zip")));
+            var ownership = new BackupOwnershipStore(storage, RemotePath.of(""), "remote-only-owner");
+            var firstRecord = ownership.read(RemotePath.of("first.zip")).orElseThrow();
+            var secondRecord = ownership.read(RemotePath.of("second.zip")).orElseThrow();
+            assertEquals(firstBytes, firstRecord.size());
+            assertEquals(secondBytes, secondRecord.size());
+            assertEquals(2, ownership.list().size(), "disabled retention must preserve all managed remote backups");
+            var inventory = new RemoteBackupInventory(storage).scan(RemotePath.of(""));
+            assertTrue(inventory.complete(), inventory.diagnostics().toString());
+            var secondEntry = inventory.entries().stream().filter(entry -> entry.path().equals(RemotePath.of("second.zip"))).findFirst().orElseThrow();
+            assertEquals(RemoteBackupVerificationResult.Status.VERIFIED, new RemoteBackupVerifier(storage).verify(RemotePath.of(""), secondEntry).status());
+            assertEquals(secondRecord.sha256(), new BackupService(storage).sha256(RemotePath.of("second.zip")));
+        }
+
+        Path restored = Files.createDirectory(temp.resolve("remote-only-restored"));
+        workflow.restoreArchive(first, restored, null);
+        assertEquals("first remote-only backup", Files.readString(restored.resolve("world/first.txt")));
+        assertFalse(Files.exists(first), "remote restoration must not create an FTB local archive");
+    }
+
+    @Test void remoteOnlyRetentionPreservesUnmanagedAndOtherOwnerArchives() throws Exception {
+        String remoteDirectory = "remote-only-retention-" + UUID.randomUUID();
+        var ownerSettings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE, remoteDirectory, "", USER, "", PASSWORD,
+                5, 20, false, false, VerificationPolicy.SHA256, false, true, "retention-owner", false, "", 0, 0, 0,
+                BackupCreationMode.REMOTE_ONLY);
+        Path sharedRoot = Files.createDirectories(temp.resolve("remote-only-retention-local"));
+        Path unmanagedSource = Files.writeString(temp.resolve("remote-only-unmanaged.txt"), "unmanaged archive is preserved");
+        try (Storage storage = new SmbStorage(ownerSettings.toSmbConfiguration(ignored -> null))) {
+            var unmanaged = new BackupService(storage).create(com.trickshotmlg.ftbbackupssmb.archival.ArchiveManifest.of(List.of(
+                    com.trickshotmlg.ftbbackupssmb.archival.ArchiveEntry.file(unmanagedSource, "unmanaged.txt"))),
+                    RemotePath.of("unmanaged.zip"), new BackupOptions(6, VerificationPolicy.SHA256, ExtractionLimits.defaults()), null);
+            assertTrue(unmanaged.archiveResult().archiveBytes() > 0);
+        }
+        var foreignSettings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE, remoteDirectory, "", USER, "", PASSWORD,
+                5, 20, false, false, VerificationPolicy.SHA256, false, true, "foreign-owner", false, "", 0, 0, 0,
+                BackupCreationMode.REMOTE_ONLY);
+        SmbArchivalWorkflow foreignWorkflow = new SmbArchivalWorkflow(() -> foreignSettings, ignored -> null, SmbStorage::new);
+        Path foreignSource = Files.writeString(temp.resolve("remote-only-foreign.txt"), "foreign managed archive is preserved");
+        foreignWorkflow.createArchive(sharedRoot.resolve("foreign.zip"), Map.of(foreignSource, "foreign.txt"), 6, null, null);
+
+        var retentionSettings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE, remoteDirectory, "", USER, "", PASSWORD,
+                5, 20, false, false, VerificationPolicy.SHA256, false, true, "retention-owner", true, "", 1, 0, 0,
+                BackupCreationMode.REMOTE_ONLY);
+        SmbArchivalWorkflow retentionWorkflow = new SmbArchivalWorkflow(() -> retentionSettings, ignored -> null, SmbStorage::new);
+        Path oldSource = Files.writeString(temp.resolve("remote-only-retention-old.txt"), "old managed archive");
+        Path currentSource = Files.writeString(temp.resolve("remote-only-retention-current.txt"), "current managed archive");
+        retentionWorkflow.createArchive(sharedRoot.resolve("old.zip"), Map.of(oldSource, "old.txt"), 6, null, null);
+        retentionWorkflow.createArchive(sharedRoot.resolve("current.zip"), Map.of(currentSource, "current.txt"), 6, null, null);
+
+        try (Storage storage = new SmbStorage(retentionSettings.toSmbConfiguration(ignored -> null))) {
+            assertFalse(storage.exists(RemotePath.of("old.zip")), "count retention prunes the older same-owner archive");
+            assertTrue(storage.exists(RemotePath.of("current.zip")));
+            assertTrue(storage.exists(RemotePath.of("unmanaged.zip")), "unmanaged archives are never pruned");
+            assertTrue(storage.exists(RemotePath.of("foreign.zip")), "other-owner archives are never pruned");
+            assertTrue(new BackupOwnershipStore(storage, RemotePath.of(""), "retention-owner").read(RemotePath.of("current.zip")).isPresent());
+            assertTrue(new BackupOwnershipStore(storage, RemotePath.of(""), "foreign-owner").read(RemotePath.of("foreign.zip")).isPresent());
+        }
+    }
+
+    @Test void remoteOnlyOwnershipFailurePreservesFinalSambaArchiveWithoutLocalFallbackOrRecord() throws Exception {
+        String remoteDirectory = "remote-only-owner-failure-" + UUID.randomUUID();
+        var settings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE, remoteDirectory, "", USER, "", PASSWORD,
+                5, 20, false, false, VerificationPolicy.SHA256, false, true, "remote-only-failure", false, "", 0, 0, 0,
+                BackupCreationMode.REMOTE_ONLY);
+        AtomicInteger connections = new AtomicInteger();
+        SmbArchivalWorkflow.StorageFactory failingOwnerWrite = configuration -> {
+            Storage storage = new SmbStorage(configuration);
+            return connections.incrementAndGet() == 2 ? failOwnershipRecordWrites(storage) : storage;
+        };
+        List<String> logs = new ArrayList<>();
+        SmbArchivalWorkflow workflow = new SmbArchivalWorkflow(() -> settings, ignored -> null, failingOwnerWrite);
+        Path source = Files.writeString(temp.resolve("remote-only-owner-failure.txt"), "published before owner write failure");
+        Path assigned = temp.resolve("remote-only-owner-failure-local/backup.zip");
+
+        IOException failure = assertThrows(IOException.class, () -> workflow.createArchive(assigned,
+                Map.of(source, "world/marker.txt"), 6, null, logs::add));
+
+        assertTrue(failure.getMessage().contains("ownership registration"));
+        assertFalse(Files.exists(assigned));
+        assertTrue(logs.stream().anyMatch(line -> line.contains("without confirmed managed recovery eligibility")));
+        assertFalse(String.join("\n", logs).contains(PASSWORD));
+        try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null))) {
+            assertTrue(storage.exists(RemotePath.of("backup.zip")), "the finalized archive remains recoverable for manual handling");
+            assertTrue(new BackupOwnershipStore(storage, RemotePath.of(""), "remote-only-failure").read(RemotePath.of("backup.zip")).isEmpty());
+            assertEquals(List.of("backup.zip"), archiveDigests(storage).keySet().stream().toList());
+        }
+    }
+
+    @Test void remoteOnlyFinalNameCollisionPreservesExistingSambaArchiveAndOwnership() throws Exception {
+        String remoteDirectory = "remote-only-collision-" + UUID.randomUUID();
+        var settings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE, remoteDirectory, "", USER, "", PASSWORD,
+                5, 20, false, false, VerificationPolicy.SHA256, false, true, "collision-owner", false, "", 0, 0, 0,
+                BackupCreationMode.REMOTE_ONLY);
+        Path marker = Files.writeString(temp.resolve("remote-only-collision-existing.txt"), "original remote object");
+        Path assigned = Files.createDirectories(temp.resolve("remote-only-collision-local"));
+        SmbArchivalWorkflow workflow = new SmbArchivalWorkflow(() -> settings, ignored -> null, SmbStorage::new);
+        workflow.createArchive(assigned.resolve("same.zip"), Map.of(marker, "marker.txt"), 6, null, null);
+        byte[] before;
+        try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null));
+             InputStream input = storage.openInput(RemotePath.of("same.zip"))) {
+            before = input.readAllBytes();
+        }
+        Path other = Files.writeString(temp.resolve("remote-only-collision-new.txt"), "must not replace original");
+
+        assertThrows(IOException.class, () -> workflow.createArchive(assigned.resolve("same.zip"), Map.of(other, "marker.txt"), 6, null, null));
+
+        try (Storage storage = new SmbStorage(settings.toSmbConfiguration(ignored -> null));
+             InputStream input = storage.openInput(RemotePath.of("same.zip"))) {
+            assertArrayEquals(before, input.readAllBytes());
+            assertTrue(new BackupOwnershipStore(storage, RemotePath.of(""), "collision-owner").read(RemotePath.of("same.zip")).isPresent());
+            assertEquals(List.of("same.zip"), archiveDigests(storage).keySet().stream().toList());
+        }
+        assertFalse(Files.exists(assigned.resolve("same.zip")));
     }
 
     @Test void unmanagedPublicationWithLocalDeletionConfiguredPreservesLocalFallback() throws Exception {

@@ -1,6 +1,6 @@
 # FTBBackupsSMB
 
-FTBBackupsSMB is an unofficial addon for FTB Backups 3. It adds native SMB2/SMB3 backup storage without an operating-system SMB mount. FTB creates a local ZIP, which the addon verifies and publishes to an SMB share. The project is licensed under [Apache-2.0](LICENSE); bundled dependencies retain their own licenses and notices.
+FTBBackupsSMB is an unofficial addon for FTB Backups 3. It adds native SMB2/SMB3 backup storage without an operating-system SMB mount. By default, FTB creates a local ZIP that the addon verifies and publishes to an SMB share; an opt-in remote-only mode streams ZIP creation directly to SMB. The project is licensed under [Apache-2.0](LICENSE); bundled dependencies retain their own licenses and notices.
 
 ## Compatibility
 
@@ -45,6 +45,7 @@ require_signing = true
 require_encryption = false
 
 [backup]
+creation_mode = "LOCAL_FIRST"
 verification = "SHA256"
 delete_local_after_upload = false
 
@@ -64,9 +65,17 @@ Set the `FTB_SMB_PASSWORD` environment variable on the server to use it; a non-e
 
 SHA-256 verification is the default. Managed ownership registration requires SHA-256 verification; active retention also requires SHA-256 and at least one enabled retention limit. Ownership is independent from retention: `ownership.enabled = true` registers backups so inventory, verification, downloads and missing-local-archive restoration can use them, while `retention.enabled = false` leaves older remote archives untouched.
 
+`backup.creation_mode` selects how FTBBackupsSMB creates the archive. `LOCAL_FIRST` is the backward-compatible default: FTB's normal local ZIP is created before it is published to SMB. `REMOTE_ONLY` streams ZIP creation directly to SMB and requires `backup.verification = "SHA256"`, enabled managed ownership, and one valid effective owner ID. Remote retention remains optional. `backup.delete_local_after_upload` has no effect in `REMOTE_ONLY`, because the mode never creates an assigned local ZIP; the addon reports this if the option is enabled.
+
 `ownership.owner_id` is the preferred stable owner ID. When it is empty, `retention.owner_id` is the legacy fallback. Existing installations with `retention.enabled = true` and only `retention.owner_id` continue to register ownership and apply retention. If both IDs are set while ownership is active, they must canonicalize to the same owner. Changing an owner ID does not migrate or adopt existing ownership records; keep it stable for the archive namespace.
 
-Local archive deletion defaults to `false`. When enabled, the addon removes only the newly created local ZIP after SHA-256 verified publication, confirmed ownership registration, successful storage closure and current-backup safety checks. If both ownership and retention are disabled, the remote archive remains unmanaged and the local ZIP is kept with a warning; enable ownership to allow safe deletion without enabling automatic retention. This is an intentional safety change from v0.3.x. Disabling retention does not remove existing ownership metadata or delete older remote archives. FTB still creates a temporary local ZIP before publication, so allow enough local disk space for the archive.
+Local archive deletion defaults to `false`. In `LOCAL_FIRST`, when enabled, the addon removes only the newly created local ZIP after SHA-256 verified publication, confirmed ownership registration, successful storage closure and current-backup safety checks. If both ownership and retention are disabled, the remote archive remains unmanaged and the local ZIP is kept with a warning; enable ownership to allow safe deletion without enabling automatic retention. This is an intentional safety change from v0.3.x. Disabling retention does not remove existing ownership metadata or delete older remote archives.
+
+In `REMOTE_ONLY`, no complete local ZIP or archive-sized local temporary file is created by the addon. Files are read and compressed as they stream to an operation-owned remote staging archive, which is verified and finalized before ownership registration. The mode still needs ordinary local storage for Minecraft, source files, FTB's own operation and temporary filesystem requirements; it does not eliminate every local disk-space requirement. FTB performs its own local cleanup and retention processing before invoking the archival plugin, and the addon cannot bypass those upstream steps. FTB index persistence occurs after the callback and is not guaranteed by callback success.
+
+SHA-256 confirms the streamed remote bytes match the completed ZIP output; it does not independently validate ZIP structure or Minecraft loadability. FTB can select manifests whose entry count or uncompressed size exceed the existing recovery extractor's configured limits, so a successfully published archive is not guaranteed to be eligible for the addon's managed extraction workflows.
+
+Remote-only creation rejects an occupied or inaccessible FTB-assigned local ZIP path and never writes a placeholder there. If remote publication succeeds but ownership registration or a later required integrity check fails, the callback fails and the finalized remote archive is preserved; its ownership state may be uncertain and administrators may need to inspect it manually. The mode does not delete or adopt such an archive. Confirmed managed remote-only backups use the existing inventory, verification, download and missing-local-archive restoration workflows. Namespace coordination is limited to this addon process; other servers and external SMB writers are not locked.
 
 ## Administrator commands
 
@@ -99,7 +108,7 @@ Archive arguments select an exact filename in the configured remote archive dire
 
 Inventory distinguishes managed, unmanaged, missing, size-mismatched, ambiguous and unknown-ownership entries. It reports when the ownership scan is incomplete. Inventory does not hash archive contents: a matching recorded size is not SHA-256 verification. Unmanaged ZIPs can be discovered and inspected, but trusted verification and verified download require valid, unambiguous ownership metadata.
 
-Ownership records are written as part of enabled remote retention. Backups made while retention is disabled can therefore appear as unmanaged. Discovery does not require retention or automatic deletion to be enabled. Enabling retention later does not adopt older archives; inventory does not create, repair or delete ownership records. Existing unmanaged files are never automatically adopted.
+Ownership records are written when `ownership.enabled = true`; legacy `retention.enabled = true` also enables ownership registration. Backups made with both disabled are unmanaged. Discovery does not require retention or automatic deletion to be enabled. Enabling ownership or retention later does not adopt older archives; inventory does not create, repair or delete ownership records. Existing unmanaged files are never automatically adopted.
 
 A successful verify command means the bytes read during that operation matched the recorded size and digest. It does not prove ZIP validity, restorability, world startup, permanent integrity, or authenticity against an attacker able to change both the archive and its ownership record.
 

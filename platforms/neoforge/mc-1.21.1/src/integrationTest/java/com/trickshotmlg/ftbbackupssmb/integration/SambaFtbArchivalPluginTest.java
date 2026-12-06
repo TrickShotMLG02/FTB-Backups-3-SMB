@@ -90,7 +90,7 @@ class SambaFtbArchivalPluginTest {
         Context context = sourceContext("direct-password-delete.zip");
         SmbAddonSettings settings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE,
                 "worlds/server", "", USER, "", PASSWORD, 5, 20, true, false,
-                VerificationPolicy.SHA256, true);
+                VerificationPolicy.SHA256, true, true, "direct-delete", false, "", 0, 0, 0);
         var plugin = new SmbArchivalPlugin(new SmbArchivalWorkflow(() -> settings,
                 name -> { fail("empty password_env must disable environment lookup"); return null; }, SmbStorage::new));
 
