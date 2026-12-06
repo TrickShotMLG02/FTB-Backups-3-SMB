@@ -96,17 +96,52 @@ public final class SmbStorage implements Storage {
     @Override public InputStream openInput(RemotePath p) throws StorageException {
         checkOpen();
         try { File f=share.openFile(path(p), of(FILE_READ_DATA, FILE_READ_ATTRIBUTES), null, ALL, FILE_OPEN, null);
-            InputStream input=f.getInputStream();
-            return new FilterInputStream(input) { @Override public void close() throws IOException { IOException primary=null; try { super.close(); } catch(IOException e){primary=e;} try{f.close();}catch(Exception e){if(primary==null)primary=new IOException("Unable to close SMB file handle",e);else primary.addSuppressed(e);} if(primary!=null)throw primary; } };
+            return managedInputStream(f, f::getInputStream);
         } catch (Exception e) { throw failure("open input",e); }
     }
     @Override public OutputStream openOutput(RemotePath p) throws StorageException { return openOutput(p,false); }
     @Override public OutputStream openOutput(RemotePath p, boolean overwrite) throws StorageException {
         checkOpen();
         try { File f=share.openFile(path(p), of(FILE_WRITE_DATA, FILE_WRITE_ATTRIBUTES, FILE_READ_ATTRIBUTES, SYNCHRONIZE), of(FILE_ATTRIBUTE_NORMAL), ALL, overwrite?FILE_OVERWRITE_IF:FILE_CREATE, null);
-            OutputStream output=f.getOutputStream();
-            return new FilterOutputStream(output) { @Override public void close() throws IOException { IOException primary=null; try { super.close(); } catch(IOException e){primary=e;} try{f.close();}catch(Exception e){if(primary==null)primary=new IOException("Unable to close SMB file handle",e);else primary.addSuppressed(e);} if(primary!=null)throw primary; } };
+            return managedOutputStream(f, f::getOutputStream);
         } catch (Exception e) { throw failure("open output",e); }
+    }
+
+    @FunctionalInterface interface InputStreamOpener { InputStream open() throws Exception; }
+    @FunctionalInterface interface OutputStreamOpener { OutputStream open() throws Exception; }
+
+    static InputStream managedInputStream(AutoCloseable handle, InputStreamOpener opener) throws Exception {
+        final InputStream input;
+        try { input=opener.open(); }
+        catch (Exception failure) { closeSuppressing(handle,failure); throw failure; }
+        return new FilterInputStream(input) {
+            @Override public void close() throws IOException {
+                IOException primary=null;
+                try { super.close(); } catch(IOException failure) { primary=failure; }
+                try { handle.close(); } catch(Exception failure) {
+                    if(primary==null) primary=new IOException("Unable to close SMB file handle",failure);
+                    else primary.addSuppressed(failure);
+                }
+                if(primary!=null) throw primary;
+            }
+        };
+    }
+
+    static OutputStream managedOutputStream(AutoCloseable handle, OutputStreamOpener opener) throws Exception {
+        final OutputStream output;
+        try { output=opener.open(); }
+        catch (Exception failure) { closeSuppressing(handle,failure); throw failure; }
+        return new FilterOutputStream(output) {
+            @Override public void close() throws IOException {
+                IOException primary=null;
+                try { super.close(); } catch(IOException failure) { primary=failure; }
+                try { handle.close(); } catch(Exception failure) {
+                    if(primary==null) primary=new IOException("Unable to close SMB file handle",failure);
+                    else primary.addSuppressed(failure);
+                }
+                if(primary!=null) throw primary;
+            }
+        };
     }
     @Override public boolean exists(RemotePath p) throws StorageException { return metadata(p).isPresent(); }
     @Override public Optional<FileMetadata> metadata(RemotePath p) throws StorageException {

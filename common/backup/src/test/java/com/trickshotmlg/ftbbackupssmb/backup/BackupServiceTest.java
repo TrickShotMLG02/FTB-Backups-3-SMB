@@ -31,6 +31,23 @@ class BackupServiceTest {
         assertArrayEquals(hash(Files.readAllBytes(temp.resolve("source/sub/bytes.bin"))),hash(Files.readAllBytes(restored.resolve("world/sub/bytes.bin"))));
         assertTrue(Files.isDirectory(restored.resolve("world/empty-dir")));assertFalse(events.isEmpty());
     }
+    @Test void directCreationUsesConfiguredCompressionAndReportsFinalizedZipBytes() throws Exception {
+        Path source=Files.write(temp.resolve("compressible.bin"),new byte[1024*1024]);
+        ArchiveManifest manifest=ArchiveManifest.of(List.of(ArchiveEntry.file(source,"extra/data.bin")));
+        TestStorage storage=new TestStorage(temp.resolve("compression-remote"));BackupService service=new BackupService(storage);
+        List<BackupProgress> events=new ArrayList<>();
+        BackupResult none=service.create(manifest,RemotePath.of("level-0.zip"),new BackupOptions(0,VerificationPolicy.SHA256,ExtractionLimits.defaults()),events::add);
+        BackupResult best=service.create(manifest,RemotePath.of("level-9.zip"),new BackupOptions(9,VerificationPolicy.SHA256,ExtractionLimits.defaults()),null);
+
+        assertTrue(best.archiveResult().archiveBytes()<none.archiveResult().archiveBytes(),"the selected compression level is passed to the ZIP writer");
+        for(BackupResult result:List.of(none,best)) {
+            assertEquals(result.archiveResult().archiveBytes(),storage.metadata(result.archive()).orElseThrow().size());
+            assertEquals(result.sha256(),digest(storage.content(result.archive())),"the digest covers the finalized ZIP including its central directory");
+        }
+        assertTrue(events.stream().anyMatch(event->event.stage()==BackupProgress.Stage.ARCHIVING));
+        assertTrue(events.stream().anyMatch(event->event.stage()==BackupProgress.Stage.VERIFYING));
+        assertTrue(storage.files().stream().noneMatch(name->name.endsWith(".part")));
+    }
     @Test void replicatesValidatedLocalArchiveWithoutChangingSource() throws Exception {
         ArchiveManifest manifest=manifest();Path archive=temp.resolve("local.zip");ArchiveResult original=ZipArchives.create(manifest,archive,6,null);byte[] before=Files.readAllBytes(archive);
         TestStorage storage=new TestStorage(temp.resolve("remote"));BackupResult result=new BackupService(storage).replicate(archive,RemotePath.of("copy.zip"),BackupOptions.defaults(),null);
@@ -41,6 +58,47 @@ class BackupServiceTest {
         TestStorage storage=new TestStorage(temp.resolve("remote"));RemotePath path=RemotePath.of("same.zip");storage.write(path,"old".getBytes());
         assertThrows(StorageException.class,()->new BackupService(storage).create(ArchiveManifest.empty(),path,BackupOptions.defaults(),null));
         assertArrayEquals("old".getBytes(),storage.content(path));
+    }
+    @Test void failedTemporaryOutputInitializationCleansOnlyTheOwnedPath() throws Exception {
+        TestStorage storage=new TestStorage(temp.resolve("open-failure"));storage.failOpenAfterCreate=true;
+        assertThrows(StorageException.class,()->new BackupService(storage).create(ArchiveManifest.empty(),RemotePath.of("failed.zip"),BackupOptions.defaults(),null));
+        assertNotNull(storage.lastOpenedPath);
+        assertFalse(storage.exists(storage.lastOpenedPath),"a file created before stream initialization failed is cleaned");
+        assertFalse(storage.exists(RemotePath.of("failed.zip")));
+
+        TestStorage collision=new TestStorage(temp.resolve("open-collision"));collision.failOpenWithCollision=true;
+        assertThrows(StorageException.class,()->new BackupService(collision).create(ArchiveManifest.empty(),RemotePath.of("failed.zip"),BackupOptions.defaults(),null));
+        assertArrayEquals("pre-existing temporary resource".getBytes(),collision.content(collision.lastOpenedPath),
+                "an explicit no-overwrite collision must never be cleaned as though it belonged to this operation");
+    }
+    @Test void missingSourceFailsWithoutPublishingAndCleansTemporaryArchive() throws Exception {
+        TestStorage storage=new TestStorage(temp.resolve("source-failure"));
+        Path missing=temp.resolve("does-not-exist");
+        ArchiveManifest manifest=ArchiveManifest.of(List.of(ArchiveEntry.file(missing,"world/missing.dat")));
+        assertThrows(IOException.class,()->new BackupService(storage).create(manifest,RemotePath.of("source-failure.zip"),BackupOptions.defaults(),null));
+        assertFalse(storage.exists(RemotePath.of("source-failure.zip")));
+        assertTrue(storage.files().stream().noneMatch(name->name.endsWith(".part")));
+    }
+    @Test void interruptedRemoteWriteRestoresInterruptStatusAndCleansTemporaryArchive() throws Exception {
+        TestStorage storage=new TestStorage(temp.resolve("interrupted-write"));storage.interruptOnWrite=true;
+        try {
+            assertThrows(InterruptedIOException.class,()->new BackupService(storage).create(manifest(),RemotePath.of("interrupted.zip"),BackupOptions.defaults(),null));
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertFalse(storage.exists(RemotePath.of("interrupted.zip")));
+            assertTrue(storage.files().stream().noneMatch(name->name.endsWith(".part")));
+        } finally { Thread.interrupted(); }
+    }
+    @Test void verificationInputCloseFailurePreventsFinalization() throws Exception {
+        TestStorage storage=new TestStorage(temp.resolve("read-close-failure"));storage.failInputClose=true;
+        assertThrows(IOException.class,()->new BackupService(storage).create(ArchiveManifest.empty(),RemotePath.of("read-close.zip"),BackupOptions.defaults(),null));
+        assertFalse(storage.exists(RemotePath.of("read-close.zip")));
+        assertTrue(storage.files().stream().noneMatch(name->name.endsWith(".part")));
+    }
+    @Test void centralDirectoryWriteFailureDoesNotPublishAndCleansTemporaryArchive() throws Exception {
+        TestStorage storage=new TestStorage(temp.resolve("zip-finalization-failure"));storage.failWriteAfterBytes=8;
+        assertThrows(IOException.class,()->new BackupService(storage).create(ArchiveManifest.empty(),RemotePath.of("zip-finish.zip"),BackupOptions.defaults(),null));
+        assertFalse(storage.exists(RemotePath.of("zip-finish.zip")));
+        assertTrue(storage.files().stream().noneMatch(name->name.endsWith(".part")));
     }
     @Test void failedWriteAndRenameCleanOnlyTemporaryRemoteFiles() throws Exception {
         TestStorage storage=new TestStorage(temp.resolve("remote"));RemotePath finalPath=RemotePath.of("safe.zip");storage.write(finalPath,"keep".getBytes());
@@ -77,13 +135,16 @@ class BackupServiceTest {
     private static String digest(byte[] bytes)throws Exception{return HexFormat.of().formatHex(hash(bytes));}
 
     static class TestStorage implements Storage {
-        final Path root;boolean failClose,failMove,failDelete,corruptNextRead;TestStorage(Path root)throws IOException{this.root=root;Files.createDirectories(root);}
+        final Path root;boolean failClose,failMove,failDelete,corruptNextRead,failOpenAfterCreate,failOpenWithCollision,interruptOnWrite,failInputClose;long failWriteAfterBytes=-1;RemotePath lastOpenedPath;TestStorage(Path root)throws IOException{this.root=root;Files.createDirectories(root);}
         Path resolve(RemotePath p){Path out=root;for(String s:p.segments())out=out.resolve(s);return out;}
         List<String> files()throws IOException{try(var walk=Files.walk(root)){return walk.filter(Files::isRegularFile).map(root::relativize).map(Path::toString).toList();}}
         byte[] content(RemotePath p)throws IOException{return Files.readAllBytes(resolve(p));}void write(RemotePath p,byte[] b)throws IOException{Files.createDirectories(resolve(p).getParent());Files.write(resolve(p),b);}
-        public InputStream openInput(RemotePath p)throws StorageException{try{InputStream in=Files.newInputStream(resolve(p));if(corruptNextRead){corruptNextRead=false;return new FilterInputStream(in){boolean changed;public int read(byte[] b,int o,int l)throws IOException{int n=super.read(b,o,l);if(!changed&&n>0){b[o]^=1;changed=true;}return n;}};}return in;}catch(IOException e){throw new StorageException(StorageException.Kind.NOT_FOUND,"missing",e);}}
+        public InputStream openInput(RemotePath p)throws StorageException{try{InputStream in=Files.newInputStream(resolve(p));if(corruptNextRead){corruptNextRead=false;in=new FilterInputStream(in){boolean changed;public int read(byte[] b,int o,int l)throws IOException{int n=super.read(b,o,l);if(!changed&&n>0){b[o]^=1;changed=true;}return n;}};}if(failInputClose){InputStream source=in;in=new FilterInputStream(source){public void close()throws IOException{super.close();throw new IOException("input close failed");}};}return in;}catch(IOException e){throw new StorageException(StorageException.Kind.NOT_FOUND,"missing",e);}}
         public OutputStream openOutput(RemotePath p)throws StorageException{return openOutput(p,false);}
-        public OutputStream openOutput(RemotePath p,boolean overwrite)throws StorageException{Path f=resolve(p);try{Files.createDirectories(f.getParent());OutputStream out=Files.newOutputStream(f,StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);return new FilterOutputStream(out){public void close()throws IOException{super.close();if(failClose)throw new IOException("close failed");}};}catch(IOException e){throw new StorageException(StorageException.Kind.ALREADY_EXISTS,"output open failed",e);}}
+        public OutputStream openOutput(RemotePath p,boolean overwrite)throws StorageException{lastOpenedPath=p;Path f=resolve(p);try{Files.createDirectories(f.getParent());
+            if(failOpenAfterCreate){Files.write(f,new byte[]{1},StandardOpenOption.CREATE_NEW);throw new StorageException(StorageException.Kind.OTHER,"stream initialization failed",null);}
+            if(failOpenWithCollision){Files.writeString(f,"pre-existing temporary resource",StandardOpenOption.CREATE_NEW);throw new StorageException(StorageException.Kind.ALREADY_EXISTS,"temporary path collision",null);}
+            OutputStream out=Files.newOutputStream(f,StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);return new FilterOutputStream(out){long written;public void write(int b)throws IOException{if(interruptOnWrite)throw new InterruptedIOException("interrupted write");if(failWriteAfterBytes>=0&&written>=failWriteAfterBytes)throw new IOException("write failed");out.write(b);written++;}public void write(byte[] b,int off,int len)throws IOException{if(interruptOnWrite)throw new InterruptedIOException("interrupted write");if(failWriteAfterBytes>=0&&written+len>failWriteAfterBytes){int allowed=(int)Math.max(0,failWriteAfterBytes-written);if(allowed>0){out.write(b,off,allowed);written+=allowed;}throw new IOException("write failed");}out.write(b,off,len);written+=len;}public void close()throws IOException{super.close();if(failClose)throw new IOException("close failed");}};}catch(StorageException e){throw e;}catch(IOException e){throw new StorageException(StorageException.Kind.ALREADY_EXISTS,"output open failed",e);}}
         public boolean exists(RemotePath p)throws StorageException{return Files.exists(resolve(p));}
         public Optional<FileMetadata> metadata(RemotePath p)throws StorageException{Path f=resolve(p);try{return Files.exists(f)?Optional.of(new FileMetadata(p,Files.isDirectory(f),Files.isDirectory(f)?-1:Files.size(f),Files.getLastModifiedTime(f).toInstant())):Optional.empty();}catch(IOException e){throw new StorageException("metadata",e);}}
         public List<FileMetadata> list(RemotePath p)throws StorageException{try(var stream=Files.list(resolve(p))){return stream.map(f->new FileMetadata(p.resolve(f.getFileName().toString()),Files.isDirectory(f),Files.isDirectory(f)?-1:size(f),Instant.EPOCH)).toList();}catch(IOException e){throw new StorageException("list",e);}}

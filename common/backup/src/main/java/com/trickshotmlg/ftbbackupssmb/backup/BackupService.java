@@ -41,8 +41,20 @@ public final class BackupService {
         if(storage.exists(destination))throw new StorageException(StorageException.Kind.ALREADY_EXISTS,"Backup destination already exists",null);
         RemotePath temporary=temporary(destination); MessageDigest digest=digest(); ArchiveResult archiveResult=null; boolean opened=false,published=false; Exception primary=null;
         try {
-            try(OutputStream remote=storage.openOutput(temporary,false)) {
+            OutputStream openedStream;
+            try {
+                openedStream=storage.openOutput(temporary,false);
                 opened=true;
+            } catch(IOException|RuntimeException openFailure) {
+                // A backend may create the unique temporary file before stream initialization fails.
+                // Preserve an existing path when the no-overwrite open explicitly reports a collision.
+                if(!(openFailure instanceof StorageException storageFailure)
+                        || storageFailure.kind()!=StorageException.Kind.ALREADY_EXISTS) {
+                    cleanupTemporary(temporary,openFailure);
+                }
+                throw openFailure;
+            }
+            try(OutputStream remote=openedStream) {
                 OutputStream checked=options.verification()==VerificationPolicy.SHA256?new DigestOutputStream(remote,digest):remote;
                 archiveResult=ZipArchives.create(manifest,checked,options.compressionLevel(),p->notify(progress,new BackupProgress(BackupProgress.Stage.ARCHIVING,p,p.bytesProcessed(),p.bytesTotal())));
             }
@@ -51,7 +63,7 @@ public final class BackupService {
             notify(progress,new BackupProgress(BackupProgress.Stage.FINALIZING,null,archiveResult.archiveBytes(),archiveResult.archiveBytes()));
             storage.move(temporary,destination,false); published=true;
             return new BackupResult(destination,archiveResult,options.verification(),checksum);
-        } catch(IOException|RuntimeException e){primary=e;throw e;}
+        } catch(IOException|RuntimeException e){restoreInterruptStatus(e);primary=e;throw e;}
         finally { if(opened&&!published)cleanupTemporary(temporary,primary); }
     }
 
@@ -85,7 +97,7 @@ public final class BackupService {
             notify(progress,new BackupProgress(BackupProgress.Stage.FINALIZING,null,validation.archiveBytes(),validation.archiveBytes()));
             storage.move(temporary,destination,false);published=true;
             return new BackupResult(destination,validation,options.verification(),checksum);
-        } catch(IOException|RuntimeException e){primary=e;throw e;}
+        } catch(IOException|RuntimeException e){restoreInterruptStatus(e);primary=e;throw e;}
         finally {if(opened&&!published)cleanupTemporary(temporary,primary);}
     }
 
@@ -139,6 +151,11 @@ public final class BackupService {
     private static RemotePath parent(RemotePath path){return path.parent().orElseGet(()->RemotePath.of(""));}
     private static RemotePath temporary(RemotePath finalPath){List<String> segments=new ArrayList<>(finalPath.parent().map(RemotePath::segments).orElse(List.of()));segments.add(finalPath.segments().get(finalPath.segments().size()-1)+"."+UUID.randomUUID()+".part");return RemotePath.of(String.join("/",segments));}
     private static MessageDigest digest(){try{return MessageDigest.getInstance("SHA-256");}catch(NoSuchAlgorithmException e){throw new AssertionError(e);}}
+    private static void restoreInterruptStatus(Throwable failure){
+        for(Throwable cause=failure;cause!=null;cause=cause.getCause()) {
+            if(cause instanceof InterruptedException||cause instanceof InterruptedIOException){Thread.currentThread().interrupt();return;}
+        }
+    }
     private static String hex(byte[] bytes){return HexFormat.of().formatHex(bytes);}
     private static void notify(Consumer<BackupProgress> listener,BackupProgress progress){if(listener!=null)listener.accept(progress);}
 
