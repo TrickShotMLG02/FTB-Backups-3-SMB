@@ -54,10 +54,12 @@ class RecoveryCliSambaIntegrationTest {
                 "", USER, "", PASSWORD, 5, 15, false, false, VerificationPolicy.SHA256,
                 false, true, "recovery-cli", 5, 0, 0);
         Path marker = Files.writeString(temp.resolve("marker.txt"), "recovery-cli-samba-marker");
+        Path level = Files.writeString(temp.resolve("level.dat"), "structural level.dat fixture; not Minecraft NBT");
         Path extra = Files.writeString(temp.resolve("extra.txt"), "recovery-cli-custom-extra-marker");
         Path archive = temp.resolve("managed survivor.zip");
         new SmbArchivalWorkflow(() -> settings, ignored -> null, SmbStorage::new)
-                .createArchive(archive, Map.of(marker, "world/marker.txt", extra, "custom/mod-config.txt"), 6, null, null);
+                .createArchive(archive, Map.of(level, "world/level.dat", marker, "world/marker.txt",
+                        extra, "custom/mod-config.txt"), 6, null, null);
         byte[] original;
         byte[] unmanagedFixture = zip("unmanaged marker");
         List<ManagedBackup> ownershipBefore;
@@ -102,7 +104,11 @@ class RecoveryCliSambaIntegrationTest {
         CliOutput prepared = run(launcher, temp, "--config", config.toString(), "prepare", "managed survivor.zip",
                 "--output-parent", outputParent.toString());
         assertEquals(0, prepared.code, prepared.stdout + prepared.stderr);
-        assertTrue(prepared.stdout.contains("No world activation was performed"));
+        assertTrue(prepared.stdout.contains("Activation: not performed"));
+        assertTrue(prepared.stdout.contains("World-root candidates:"));
+        assertTrue(prepared.stdout.contains("world/"));
+        assertTrue(prepared.stdout.contains("World loadability: not tested"));
+        assertTrue(prepared.stdout.contains("Disk-space preflight is an estimate"));
         assertTrue(prepared.stdout.contains("Verified archive bytes: " + ownershipBefore.getFirst().size()));
         assertTrue(prepared.stdout.contains("Verified SHA-256: " + ownershipBefore.getFirst().sha256()));
         Path recoveryDirectory;
@@ -112,6 +118,9 @@ class RecoveryCliSambaIntegrationTest {
         }
         assertTrue(Files.isRegularFile(recoveryDirectory.resolve("READY")));
         assertTrue(Files.readString(recoveryDirectory.resolve("recovery-manifest.json")).contains("managed survivor.zip"));
+        assertTrue(Files.readString(recoveryDirectory.resolve("recovery-manifest.json")).contains("SINGLE_CANDIDATE"));
+        assertTrue(Files.readString(recoveryDirectory.resolve("recovery-manifest.json")).contains("worldLoadabilityTested"));
+        assertEquals("structural level.dat fixture; not Minecraft NBT", Files.readString(recoveryDirectory.resolve("contents/world/level.dat")));
         assertEquals("recovery-cli-samba-marker", Files.readString(recoveryDirectory.resolve("contents/world/marker.txt")));
         assertEquals("recovery-cli-custom-extra-marker", Files.readString(recoveryDirectory.resolve("contents/custom/mod-config.txt")));
         assertEquals("preserve existing recovery", Files.readString(preexisting.resolve("keep.txt")));

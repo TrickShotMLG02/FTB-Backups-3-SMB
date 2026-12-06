@@ -31,3 +31,7 @@ https://github.com/tomlj/tomlj
 Gson 2.12.1 (com.google.code.gson:gson)
 Licensed under Apache-2.0. See licenses/Apache-2.0.txt.
 https://github.com/google/gson
+
+Error Prone Annotations 2.36.0 (com.google.errorprone:error_prone_annotations)
+Licensed under Apache-2.0. See licenses/Apache-2.0.txt.
+https://errorprone.info/

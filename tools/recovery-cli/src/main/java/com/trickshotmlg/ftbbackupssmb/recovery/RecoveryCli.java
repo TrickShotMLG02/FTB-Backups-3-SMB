@@ -132,8 +132,11 @@ public final class RecoveryCli {
             out.println("Verified SHA-256: " + prepared.verifiedSha256());
             out.println("Recovery directory: " + safe(prepared.recoveryDirectory().toString(), 512));
             out.println("Extracted contents: " + safe(prepared.contentsDirectory().toString(), 512));
+            printStructuralInspection(prepared.structuralInspection());
             out.println("Completion marker: READY (application-level preparation complete)");
-            out.println("No world activation was performed. Inspect the complete contents and stop Minecraft before any manual activation.");
+            out.println("World loadability: not tested");
+            out.println("Activation: not performed. Inspect the complete contents and stop Minecraft before any manual activation.");
+            out.println("Disk-space preflight is an estimate; later extraction failures remain possible.");
             out.println("Keep recovery output outside Minecraft server and backup inputs; no existing installation files were changed.");
             return RecoveryExitCode.SUCCESS.value();
         } catch (RecoveryPreparationService.PreparationException failure) {
@@ -293,6 +296,30 @@ public final class RecoveryCli {
         if (diagnostics.size() > MAX_DIAGNOSTICS) out.println("  - " + (diagnostics.size() - MAX_DIAGNOSTICS) + " additional diagnostics omitted");
     }
 
+    private void printStructuralInspection(RecoveryStructureInspector.Inspection inspection) {
+        out.println("Structural inspection: " + switch (inspection.outcome()) {
+            case SINGLE_CANDIDATE -> "one structural world-root candidate (not validated)";
+            case MULTIPLE_CANDIDATES -> "multiple structural world-root candidates (none selected)";
+            case NO_CANDIDATE -> "no recognizable world-root candidate";
+            case INSPECTION_INCOMPLETE -> "incomplete; inspect the recovered tree manually";
+        });
+        out.println("World-root candidates:");
+        if (inspection.candidatePaths().isEmpty()) out.println("  (none detected)");
+        for (String candidate : inspection.candidatePaths())
+            out.println("  " + safe(candidate.equals(".") ? "./" : candidate + "/", 256));
+        if (inspection.candidatePathsTruncated())
+            out.println("  ... " + (inspection.candidateCount() - inspection.candidatePaths().size()) + " more candidate paths omitted");
+
+        out.println("Additional recovered contents (top-level entries outside candidate-containing directories):");
+        if (inspection.additionalTopLevelContents().isEmpty()) out.println("  (none identified)");
+        for (String entry : inspection.additionalTopLevelContents()) out.println("  " + safe(entry, 256));
+        if (inspection.additionalContentsTruncated())
+            out.println("  ... " + (inspection.additionalTopLevelCount() - inspection.additionalTopLevelContents().size()) + " more entries omitted");
+        out.println("These paths are not attributed to a specific archive source such as FTB extra_files.");
+        if (!inspection.inspectionComplete())
+            out.println("Structural scan visited at most " + inspection.inspectedEntries() + " entries and was bounded; results may be incomplete.");
+    }
+
     private void printHelp() {
         out.println("Usage: ftbbackupssmb-recovery [--config <path>] <command>");
         out.println();
@@ -301,7 +328,7 @@ public final class RecoveryCli {
         out.println("  info <archive>        Inspect one exact remote archive without hashing it.");
         out.println("  verify <archive>      Stream and compare a managed archive's size and SHA-256.");
         out.println("  prepare <archive> --output-parent <path>");
-        out.println("                        Verify and extract a managed archive into a new isolated directory.");
+        out.println("                        Verify and extract a managed archive into a new isolated directory; inspect candidate world roots.");
         out.println("  --help, -h            Show this help.");
         out.println("  --version             Show the application version.");
         out.println("  --config <path>       Select an addon's config/ftbbackupssmb.toml file.");

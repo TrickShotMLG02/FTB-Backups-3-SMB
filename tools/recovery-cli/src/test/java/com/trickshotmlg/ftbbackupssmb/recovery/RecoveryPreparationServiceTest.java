@@ -20,6 +20,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
@@ -41,7 +42,12 @@ class RecoveryPreparationServiceTest {
         Path unrelated = Files.createDirectory(output.resolve("keep-me"));
         Files.writeString(unrelated.resolve("note.txt"), "untouched");
 
-        RecoveryPreparationService.PreparedRecovery prepared = service(remote, defaultExtractor())
+        RecoveryPreparationService.ArchiveExtractor markerOrdering = (archive, destination, limits, progress) -> {
+            assertFalse(Files.exists(destination.getParent().resolve("READY")));
+            assertFalse(Files.exists(destination.getParent().resolve("recovery-manifest.json")));
+            return defaultExtractor().extract(archive, destination, limits, progress);
+        };
+        RecoveryPreparationService.PreparedRecovery prepared = service(remote, markerOrdering)
                 .prepare("survival world.zip", output, Optional.empty());
 
         assertTrue(Files.isRegularFile(prepared.recoveryDirectory().resolve("READY")));
@@ -52,12 +58,18 @@ class RecoveryPreparationServiceTest {
         assertTrue(manifest.contains("survival world.zip"));
         assertTrue(manifest.contains("test-owner"));
         assertTrue(manifest.contains(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(zip))));
+        assertTrue(manifest.contains("SINGLE_CANDIDATE"));
+        assertTrue(manifest.contains("world"));
+        assertTrue(manifest.contains("custom/"));
+        assertTrue(manifest.contains("\"worldLoadabilityTested\": false"));
         assertTrue(manifest.contains("\"activationPerformed\": false"));
         assertFalse(manifest.contains("direct-disposable-secret"));
         assertFalse(Files.exists(prepared.recoveryDirectory().resolve("contents/recovery-manifest.json")));
         assertEquals("untouched", Files.readString(unrelated.resolve("note.txt")));
         assertEquals(2, Files.list(output).count());
         assertEquals(zip.length, prepared.verifiedArchiveBytes());
+        assertEquals(RecoveryStructureInspector.Outcome.SINGLE_CANDIDATE, prepared.structuralInspection().outcome());
+        assertEquals(List.of("world"), prepared.structuralInspection().candidatePaths());
     }
 
     @Test void sameSizeRemoteCorruptionFailsBeforeExtractionAndCleansOwnedOperationFiles() throws Exception {
@@ -97,6 +109,39 @@ class RecoveryPreparationServiceTest {
         var invalidArchive = assertThrows(RecoveryPreparationService.PreparationException.class,
                 () -> service.prepare("invalid.zip", output, Optional.empty()));
         assertEquals(RecoveryExitCode.INTEGRITY_OR_ARCHIVE_FAILURE, invalidArchive.exitCode());
+        assertEquals(0, Files.list(output).count());
+    }
+
+    @Test void archivesWithoutRecognizableWorldRootsStillPrepareSuccessfullyForManualInspection() throws Exception {
+        RecoveryCliTest.InMemoryStorage remote = new RecoveryCliTest.InMemoryStorage();
+        byte[] zip = zip(Map.of("server.properties", "preserved as archive content", "custom/mod-file.txt", "extra"));
+        remote.put("server bundle.zip", zip);
+        register(remote, "server bundle.zip", zip);
+        Path output = Files.createDirectory(temp.resolve("output"));
+
+        var prepared = service(remote, defaultExtractor()).prepare("server bundle.zip", output, Optional.empty());
+
+        assertEquals(RecoveryStructureInspector.Outcome.NO_CANDIDATE, prepared.structuralInspection().outcome());
+        assertTrue(Files.isRegularFile(prepared.recoveryDirectory().resolve("READY")));
+        assertEquals("preserved as archive content", Files.readString(prepared.contentsDirectory().resolve("server.properties")));
+    }
+
+    @Test void manifestCreationFailureDoesNotLeaveAReadyRecovery() throws Exception {
+        RecoveryCliTest.InMemoryStorage remote = new RecoveryCliTest.InMemoryStorage();
+        byte[] zip = zip(Map.of("world/level.dat", "fixture"));
+        remote.put("world.zip", zip);
+        register(remote, "world.zip", zip);
+        Path output = Files.createDirectory(temp.resolve("output"));
+        RecoveryPreparationService.ArchiveExtractor manifestCollision = (archive, destination, limits, progress) -> {
+            var result = defaultExtractor().extract(archive, destination, limits, progress);
+            Files.writeString(destination.getParent().resolve("recovery-manifest.json"), "unexpected collision");
+            return result;
+        };
+
+        var failure = assertThrows(RecoveryPreparationService.PreparationException.class,
+                () -> service(remote, manifestCollision).prepare("world.zip", output, Optional.empty()));
+
+        assertEquals(RecoveryExitCode.LOCAL_PREPARATION_OR_EXTRACTION_FAILURE, failure.exitCode());
         assertEquals(0, Files.list(output).count());
     }
 
@@ -179,6 +224,16 @@ class RecoveryPreparationServiceTest {
         var insideFailure = assertThrows(RecoveryPreparationService.PreparationException.class,
                 () -> service(remote, defaultExtractor()).prepare("world.zip", server, Optional.of(server)));
         assertEquals(RecoveryExitCode.LOCAL_PREPARATION_OR_EXTRACTION_FAILURE, insideFailure.exitCode());
+        Path child = Files.createDirectory(server.resolve("child"));
+        var normalizedAliasFailure = assertThrows(RecoveryPreparationService.PreparationException.class,
+                () -> service(remote, defaultExtractor()).prepare("world.zip", child.resolve(".."), Optional.of(server.resolve("."))));
+        assertEquals(RecoveryExitCode.LOCAL_PREPARATION_OR_EXTRACTION_FAILURE, normalizedAliasFailure.exitCode());
+        Path caseAlias = Path.of(server.toString().toUpperCase(java.util.Locale.ROOT));
+        if (Files.isDirectory(caseAlias) && Files.isSameFile(caseAlias, server)) {
+            var caseAliasFailure = assertThrows(RecoveryPreparationService.PreparationException.class,
+                    () -> service(remote, defaultExtractor()).prepare("world.zip", server, Optional.of(caseAlias)));
+            assertEquals(RecoveryExitCode.LOCAL_PREPARATION_OR_EXTRACTION_FAILURE, caseAliasFailure.exitCode());
+        }
 
         Path real = Files.createDirectory(temp.resolve("real-output"));
         Path link = temp.resolve("output-link");

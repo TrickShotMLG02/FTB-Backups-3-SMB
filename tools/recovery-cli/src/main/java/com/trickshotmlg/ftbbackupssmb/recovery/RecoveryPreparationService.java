@@ -84,9 +84,15 @@ public final class RecoveryPreparationService {
             throw failure(RecoveryExitCode.LOCAL_PREPARATION_OR_EXTRACTION_FAILURE,
                     "Output parent must be an existing accessible directory with no symbolic links in its path.");
         }
-        if (knownServerRoot.map(path -> outputParent.startsWith(path.toAbsolutePath().normalize())).orElse(false))
+        try {
+            if (knownServerRoot.isPresent()
+                    && outputParent.toRealPath().startsWith(knownServerRoot.orElseThrow().toAbsolutePath().normalize().toRealPath()))
+                throw failure(RecoveryExitCode.LOCAL_PREPARATION_OR_EXTRACTION_FAILURE,
+                        "Recovery output must be outside the known Minecraft server directory.");
+        } catch (IOException | SecurityException pathFailure) {
             throw failure(RecoveryExitCode.LOCAL_PREPARATION_OR_EXTRACTION_FAILURE,
-                    "Recovery output must be outside the known Minecraft server directory.");
+                    "Known server and output paths could not be resolved safely.");
+        }
 
         Path staging = null;
         Path recovery = null;
@@ -140,15 +146,20 @@ public final class RecoveryPreparationService {
             }
             staging = null;
 
+            RecoveryStructureInspector.Inspection inspection = RecoveryStructureInspector.inspect(contents);
             Instant preparedAt = clock.instant();
-            RecoveryManifest manifest = new RecoveryManifest(1, utilityVersion, archiveFilename,
+            RecoveryManifest manifest = new RecoveryManifest(2, utilityVersion, archiveFilename,
                     download.ownerId().orElseThrow(), download.recordedCompletedAt().orElseThrow().toString(),
                     download.transferredBytes().orElseThrow(), download.actualSha256().orElseThrow(), preparedAt.toString(),
-                    "contents", true, extracted.files(), extracted.directories(), extracted.uncompressedBytes(), false);
+                    "contents", true, extracted.files(), extracted.directories(), extracted.uncompressedBytes(),
+                    inspection.outcome().name(), inspection.candidatePaths(), inspection.candidateCount(),
+                    inspection.candidatePathsTruncated(), inspection.additionalTopLevelContents(),
+                    inspection.additionalTopLevelCount(), inspection.additionalContentsTruncated(),
+                    inspection.inspectionComplete(), inspection.inspectedEntries(), false, false);
             writeNewFile(recovery.resolve("recovery-manifest.json"), JSON.toJson(manifest));
-            writeNewFile(recovery.resolve("READY"), "Prepared successfully. No activation was performed.\n");
+            Files.createFile(recovery.resolve("READY"));
             return new PreparedRecovery(archiveFilename, recovery, contents, download.transferredBytes().orElseThrow(),
-                    download.actualSha256().orElseThrow(), extracted, preparedAt);
+                    download.actualSha256().orElseThrow(), extracted, inspection, preparedAt);
         } catch (PreparationException primary) {
             throw cleanFailure(primary, recovery, staging, download);
         } catch (IOException | RuntimeException localFailure) {
@@ -360,14 +371,19 @@ public final class RecoveryPreparationService {
 
     public record PreparedRecovery(String archiveFilename, Path recoveryDirectory, Path contentsDirectory,
                                    long verifiedArchiveBytes, String verifiedSha256, ArchiveResult extraction,
-                                   Instant preparedAt) { }
+                                   RecoveryStructureInspector.Inspection structuralInspection, Instant preparedAt) { }
 
     /** Credential-free source and extraction summary. It does not authenticate or validate extracted files. */
     private record RecoveryManifest(int formatVersion, String utilityVersion, String sourceArchiveFilename,
                                     String ownerId, String recordedBackupCompletedAt, long verifiedArchiveBytes,
                                     String verifiedSha256, String preparedAt, String extractedContents,
                                     boolean sourceZipValidated, long extractedFiles, long extractedDirectories,
-                                    long extractedBytes, boolean activationPerformed) { }
+                                    long extractedBytes, String structuralInspectionOutcome,
+                                    List<String> worldRootCandidates, long worldRootCandidateCount,
+                                    boolean worldRootCandidatesTruncated, List<String> additionalTopLevelContents,
+                                    long additionalTopLevelContentsCount, boolean additionalContentsTruncated,
+                                    boolean structuralInspectionComplete, long inspectedFilesystemEntries,
+                                    boolean worldLoadabilityTested, boolean activationPerformed) { }
 
     @FunctionalInterface interface SpaceProbe { long available(Path directory) throws IOException; }
     @FunctionalInterface interface ArchiveExtractor {
