@@ -100,6 +100,21 @@ class BackupServiceTest {
         assertFalse(storage.exists(RemotePath.of("zip-finish.zip")));
         assertTrue(storage.files().stream().noneMatch(name->name.endsWith(".part")));
     }
+    @Test void temporaryMetadataFailurePreventsFinalizationAndCleansPartFile() throws Exception {
+        TestStorage storage=new TestStorage(temp.resolve("metadata-failure"));storage.failTemporaryMetadataOnce=true;
+        assertThrows(StorageException.class,()->new BackupService(storage).create(ArchiveManifest.empty(),RemotePath.of("metadata.zip"),BackupOptions.defaults(),null));
+        assertFalse(storage.exists(RemotePath.of("metadata.zip")));
+        assertTrue(storage.files().stream().noneMatch(name->name.endsWith(".part")));
+    }
+    @Test void uncertainFinalMoveFailureDoesNotDeletePossiblePublishedArchive() throws Exception {
+        TestStorage storage=new TestStorage(temp.resolve("uncertain-move"));storage.moveThenFail=true;
+        RemotePath target=RemotePath.of("uncertain.zip");
+        assertThrows(StorageException.class,()->new BackupService(storage).create(ArchiveManifest.empty(),target,BackupOptions.defaults(),null));
+        assertTrue(storage.exists(target),"the backend may have completed the move before reporting failure");
+        Path copy=Files.write(temp.resolve("uncertain-copy.zip"),storage.content(target));
+        assertEquals(0,ZipArchives.validate(copy,ExtractionLimits.defaults()).files());
+        assertTrue(storage.files().stream().noneMatch(name->name.endsWith(".part")));
+    }
     @Test void failedWriteAndRenameCleanOnlyTemporaryRemoteFiles() throws Exception {
         TestStorage storage=new TestStorage(temp.resolve("remote"));RemotePath finalPath=RemotePath.of("safe.zip");storage.write(finalPath,"keep".getBytes());
         storage.failClose=true;assertThrows(IOException.class,()->new BackupService(storage).create(manifest(),RemotePath.of("failed.zip"),BackupOptions.defaults(),null));
@@ -135,7 +150,7 @@ class BackupServiceTest {
     private static String digest(byte[] bytes)throws Exception{return HexFormat.of().formatHex(hash(bytes));}
 
     static class TestStorage implements Storage {
-        final Path root;boolean failClose,failMove,failDelete,corruptNextRead,failOpenAfterCreate,failOpenWithCollision,interruptOnWrite,failInputClose;long failWriteAfterBytes=-1;RemotePath lastOpenedPath;TestStorage(Path root)throws IOException{this.root=root;Files.createDirectories(root);}
+        final Path root;boolean failClose,failMove,failDelete,corruptNextRead,failOpenAfterCreate,failOpenWithCollision,interruptOnWrite,failInputClose,failTemporaryMetadataOnce,moveThenFail;long failWriteAfterBytes=-1;RemotePath lastOpenedPath;TestStorage(Path root)throws IOException{this.root=root;Files.createDirectories(root);}
         Path resolve(RemotePath p){Path out=root;for(String s:p.segments())out=out.resolve(s);return out;}
         List<String> files()throws IOException{try(var walk=Files.walk(root)){return walk.filter(Files::isRegularFile).map(root::relativize).map(Path::toString).toList();}}
         byte[] content(RemotePath p)throws IOException{return Files.readAllBytes(resolve(p));}void write(RemotePath p,byte[] b)throws IOException{Files.createDirectories(resolve(p).getParent());Files.write(resolve(p),b);}
@@ -146,13 +161,13 @@ class BackupServiceTest {
             if(failOpenWithCollision){Files.writeString(f,"pre-existing temporary resource",StandardOpenOption.CREATE_NEW);throw new StorageException(StorageException.Kind.ALREADY_EXISTS,"temporary path collision",null);}
             OutputStream out=Files.newOutputStream(f,StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);return new FilterOutputStream(out){long written;public void write(int b)throws IOException{if(interruptOnWrite)throw new InterruptedIOException("interrupted write");if(failWriteAfterBytes>=0&&written>=failWriteAfterBytes)throw new IOException("write failed");out.write(b);written++;}public void write(byte[] b,int off,int len)throws IOException{if(interruptOnWrite)throw new InterruptedIOException("interrupted write");if(failWriteAfterBytes>=0&&written+len>failWriteAfterBytes){int allowed=(int)Math.max(0,failWriteAfterBytes-written);if(allowed>0){out.write(b,off,allowed);written+=allowed;}throw new IOException("write failed");}out.write(b,off,len);written+=len;}public void close()throws IOException{super.close();if(failClose)throw new IOException("close failed");}};}catch(StorageException e){throw e;}catch(IOException e){throw new StorageException(StorageException.Kind.ALREADY_EXISTS,"output open failed",e);}}
         public boolean exists(RemotePath p)throws StorageException{return Files.exists(resolve(p));}
-        public Optional<FileMetadata> metadata(RemotePath p)throws StorageException{Path f=resolve(p);try{return Files.exists(f)?Optional.of(new FileMetadata(p,Files.isDirectory(f),Files.isDirectory(f)?-1:Files.size(f),Files.getLastModifiedTime(f).toInstant())):Optional.empty();}catch(IOException e){throw new StorageException("metadata",e);}}
+        public Optional<FileMetadata> metadata(RemotePath p)throws StorageException{if(failTemporaryMetadataOnce&&p.toString().endsWith(".part")){failTemporaryMetadataOnce=false;throw new StorageException("temporary metadata failure");}Path f=resolve(p);try{return Files.exists(f)?Optional.of(new FileMetadata(p,Files.isDirectory(f),Files.isDirectory(f)?-1:Files.size(f),Files.getLastModifiedTime(f).toInstant())):Optional.empty();}catch(IOException e){throw new StorageException("metadata",e);}}
         public List<FileMetadata> list(RemotePath p)throws StorageException{try(var stream=Files.list(resolve(p))){return stream.map(f->new FileMetadata(p.resolve(f.getFileName().toString()),Files.isDirectory(f),Files.isDirectory(f)?-1:size(f),Instant.EPOCH)).toList();}catch(IOException e){throw new StorageException("list",e);}}
         private long size(Path p){try{return Files.size(p);}catch(IOException e){return -1;}}
         public void createDirectories(RemotePath p)throws StorageException{try{Files.createDirectories(resolve(p));}catch(IOException e){throw new StorageException("mkdir",e);}}
         public void delete(RemotePath p)throws StorageException{if(failDelete)throw new StorageException("delete failed");try{Files.deleteIfExists(resolve(p));}catch(IOException e){throw new StorageException("delete",e);}}
         public void move(RemotePath a,RemotePath b)throws StorageException{move(a,b,false);}
-        public void move(RemotePath a,RemotePath b,boolean overwrite)throws StorageException{if(failMove){failMove=false;throw new StorageException("move failure");}try{if(overwrite)Files.move(resolve(a),resolve(b),StandardCopyOption.REPLACE_EXISTING);else Files.move(resolve(a),resolve(b));}catch(IOException e){throw new StorageException("move",e);}}
+        public void move(RemotePath a,RemotePath b,boolean overwrite)throws StorageException{if(failMove){failMove=false;throw new StorageException("move failure");}try{if(overwrite)Files.move(resolve(a),resolve(b),StandardCopyOption.REPLACE_EXISTING);else Files.move(resolve(a),resolve(b));if(moveThenFail){moveThenFail=false;throw new StorageException("move response lost after server-side rename");}}catch(StorageException e){throw e;}catch(IOException e){throw new StorageException("move",e);}}
         public void close(){}
     }
 }
