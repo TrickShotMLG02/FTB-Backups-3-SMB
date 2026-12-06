@@ -46,6 +46,7 @@ tasks.register<Test>("integrationTest") {
     testClassesDirs = integrationTest.output.classesDirs
     classpath = integrationTest.runtimeClasspath
     useJUnitPlatform()
+    systemProperty("ftbbackupssmb.test.version", project.version.toString())
     failOnNoDiscoveredTests = true
 }
 

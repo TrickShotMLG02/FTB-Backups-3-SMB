@@ -79,7 +79,7 @@ class RecoveryCliSambaIntegrationTest {
         CliOutput version = run(launcher, temp, "--version");
         assertEquals(0, help.code, help.stderr);
         assertEquals(0, version.code, version.stderr);
-        assertTrue(version.stdout.contains("ftbbackupssmb-recovery 0.3.0-SNAPSHOT"));
+        assertTrue(version.stdout.contains("ftbbackupssmb-recovery " + System.getProperty("ftbbackupssmb.test.version")));
         assertTrue(help.stdout.contains("info <archive>"));
 
         CliOutput list = run(launcher, temp, "--config", config.toString(), "list");
