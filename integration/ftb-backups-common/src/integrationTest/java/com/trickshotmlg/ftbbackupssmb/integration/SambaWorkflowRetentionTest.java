@@ -105,6 +105,59 @@ class SambaWorkflowRetentionTest {
         }
     }
 
+    @Test void sambaStreamingHonorsRecoveryBoundariesAndLimitFailurePreservesExistingManagedData() throws Exception {
+        String compatibleNamespace="archive-limits-compatible-"+UUID.randomUUID();
+        var compatibleSettings=new SmbAddonSettings(SAMBA.getHost(),SAMBA.getMappedPort(445),SHARE,compatibleNamespace,"",USER,"",PASSWORD,
+                5,20,false,false,VerificationPolicy.SHA256,false,true,"limit-compatible",false,"",0,0,0,BackupCreationMode.REMOTE_ONLY);
+        Path payload=Files.writeString(temp.resolve("samba-limit-payload"),"12345678");
+        Path empty=Files.createFile(temp.resolve("samba-limit-empty"));
+        Path assigned=temp.resolve("samba-limits-local/compatible.zip");
+        ExtractionLimits exact=new ExtractionLimits(2,8,8);
+        SmbArchivalWorkflow compatible=new SmbArchivalWorkflow(()->compatibleSettings,ignored->null,SmbStorage::new,()->null,()->exact);
+        long returned=compatible.createArchive(assigned,Map.of(payload,"world/data.bin",empty,"world/empty.bin"),6,null,null);
+        assertFalse(Files.exists(assigned));
+        try(Storage storage=new SmbStorage(compatibleSettings.toSmbConfiguration(ignored->null))) {
+            RemotePath archive=RemotePath.of("compatible.zip");
+            var record=new BackupOwnershipStore(storage,RemotePath.of(""),"limit-compatible").read(archive).orElseThrow();
+            assertEquals(returned,storage.metadata(archive).orElseThrow().size());
+            assertEquals(returned,record.size());
+            assertEquals(new BackupService(storage).sha256(archive),record.sha256());
+            Path restored=temp.resolve("samba-limits-restored");
+            new BackupService(storage).restore(archive,restored,new RestoreOptions(false,exact,temp,returned,record.sha256()),null);
+            assertEquals("12345678",Files.readString(restored.resolve("world/data.bin")));
+            assertEquals(0,Files.size(restored.resolve("world/empty.bin")));
+        }
+
+        String failureNamespace="archive-limits-failure-"+UUID.randomUUID();
+        var retentionSettings=new SmbAddonSettings(SAMBA.getHost(),SAMBA.getMappedPort(445),SHARE,failureNamespace,"",USER,"",PASSWORD,
+                5,20,false,false,VerificationPolicy.SHA256,false,true,"limit-protected",true,"",1,0,0,BackupCreationMode.REMOTE_ONLY);
+        SmbArchivalWorkflow seed=new SmbArchivalWorkflow(()->retentionSettings,ignored->null,SmbStorage::new);
+        Path oldSource=Files.writeString(temp.resolve("samba-limit-old"),"old managed bytes");
+        seed.createArchive(temp.resolve("samba-limit-old-local/old.zip"),Map.of(oldSource,"old.txt"),6,null,null);
+        byte[] oldArchive;
+        List<ManagedBackup> oldRecords;
+        byte[] unrelated="unrelated finalized remote file".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        try(Storage storage=new SmbStorage(retentionSettings.toSmbConfiguration(ignored->null))) {
+            oldArchive=storageBytes(storage,RemotePath.of("old.zip"));
+            try(OutputStream out=storage.openOutput(RemotePath.of("unrelated.zip"),false)){out.write(unrelated);}
+            oldRecords=new BackupOwnershipStore(storage,RemotePath.of(""),"limit-protected").list();
+        }
+        Path oversized=Files.write(temp.resolve("samba-limit-oversized"),new byte[9]);
+        SmbArchivalWorkflow constrained=new SmbArchivalWorkflow(()->retentionSettings,ignored->null,SmbStorage::new,()->null,
+                ()->new ExtractionLimits(1,8,8));
+        Path failedLocal=temp.resolve("samba-limit-failed-local/too-large.zip");
+        IOException failure=assertThrows(IOException.class,()->constrained.createArchive(failedLocal,Map.of(oversized,"too-large.bin"),6,null,null));
+        assertTrue(failure.getMessage().contains("uncompressed byte limit"));
+        assertFalse(Files.exists(failedLocal));
+        try(Storage storage=new SmbStorage(retentionSettings.toSmbConfiguration(ignored->null))) {
+            assertFalse(storage.exists(RemotePath.of("too-large.zip")));
+            assertArrayEquals(oldArchive,storageBytes(storage,RemotePath.of("old.zip")));
+            assertArrayEquals(unrelated,storageBytes(storage,RemotePath.of("unrelated.zip")));
+            assertEquals(oldRecords,new BackupOwnershipStore(storage,RemotePath.of(""),"limit-protected").list());
+            assertFalse(storage.list(RemotePath.of("")).stream().anyMatch(metadata->metadata.path().toString().endsWith(".part")));
+        }
+    }
+
     @Test void independentOwnershipAllowsLocalDeletionAndNativeMissingArchivePreparationWithoutRetention() throws Exception {
         String remoteDirectory = "ownership-delete-no-retention-" + UUID.randomUUID();
         var settings = new SmbAddonSettings(SAMBA.getHost(), SAMBA.getMappedPort(445), SHARE, remoteDirectory, "", USER, "", PASSWORD,
@@ -551,5 +604,9 @@ class SambaWorkflowRetentionTest {
             if (!entry.directory() && entry.path().toString().toLowerCase(Locale.ROOT).endsWith(".zip"))
                 digests.put(entry.path().toString(), backups.sha256(entry.path()));
         return digests;
+    }
+
+    private static byte[] storageBytes(Storage storage,RemotePath path)throws IOException {
+        try(InputStream input=storage.openInput(path)){return input.readAllBytes();}
     }
 }
