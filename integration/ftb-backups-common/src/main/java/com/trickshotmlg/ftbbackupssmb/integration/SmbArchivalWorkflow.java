@@ -1,11 +1,13 @@
 package com.trickshotmlg.ftbbackupssmb.integration;
 
 import com.trickshotmlg.ftbbackupssmb.archival.ArchiveManifest;
+import com.trickshotmlg.ftbbackupssmb.archival.ArchiveLimitException;
 import com.trickshotmlg.ftbbackupssmb.archival.ArchiveProgress;
 import com.trickshotmlg.ftbbackupssmb.archival.ArchiveResult;
 import com.trickshotmlg.ftbbackupssmb.archival.ExtractionLimits;
 import com.trickshotmlg.ftbbackupssmb.archival.ZipArchives;
 import com.trickshotmlg.ftbbackupssmb.backup.BackupService;
+import com.trickshotmlg.ftbbackupssmb.backup.BackupOptions;
 import com.trickshotmlg.ftbbackupssmb.backup.BackupNamespaceLock;
 import com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore;
 import com.trickshotmlg.ftbbackupssmb.backup.CurrentBackupIntegrityException;
@@ -53,6 +55,7 @@ public final class SmbArchivalWorkflow {
     private final Function<String, String> environment;
     private final StorageFactory storageFactory;
     private final Supplier<Path> protectedConfigFile;
+    private final Supplier<ExtractionLimits> archiveLimits;
 
     public SmbArchivalWorkflow(Supplier<SmbAddonSettings> settings, Function<String, String> environment,
                                StorageFactory storageFactory) {
@@ -61,10 +64,17 @@ public final class SmbArchivalWorkflow {
 
     public SmbArchivalWorkflow(Supplier<SmbAddonSettings> settings, Function<String, String> environment,
                                StorageFactory storageFactory, Supplier<Path> protectedConfigFile) {
+        this(settings, environment, storageFactory, protectedConfigFile, ExtractionLimits::defaults);
+    }
+
+    SmbArchivalWorkflow(Supplier<SmbAddonSettings> settings, Function<String, String> environment,
+                        StorageFactory storageFactory, Supplier<Path> protectedConfigFile,
+                        Supplier<ExtractionLimits> archiveLimits) {
         this.settings = Objects.requireNonNull(settings);
         this.environment = Objects.requireNonNull(environment);
         this.storageFactory = Objects.requireNonNull(storageFactory);
         this.protectedConfigFile = Objects.requireNonNull(protectedConfigFile);
+        this.archiveLimits = Objects.requireNonNull(archiveLimits);
     }
 
     /**
@@ -80,11 +90,13 @@ public final class SmbArchivalWorkflow {
         if (compressionLevel < 0 || compressionLevel > 9) {
             throw new IllegalArgumentException("FTB compression level must be between 0 and 9");
         }
+        ExtractionLimits operationLimits = Objects.requireNonNull(archiveLimits.get(), "archive limits");
+        ZipArchives.validateCreationManifest(archiveManifest, operationLimits);
         Path destination = archivePath.toAbsolutePath().normalize();
         if (operationSettings.creationMode() == BackupCreationMode.REMOTE_ONLY) {
-            return createRemoteOnlyArchive(operationSettings, destination, archiveManifest, compressionLevel, progress, log);
+            return createRemoteOnlyArchive(operationSettings, destination, archiveManifest, compressionLevel, operationLimits, progress, log);
         }
-        var backupOptions = operationSettings.backupOptions();
+        var backupOptions = new BackupOptions(6, operationSettings.verification(), operationLimits);
         Path parent = destination.getParent();
         if (parent == null || destination.getFileName() == null) throw new IOException("Invalid FTB archive destination");
         Files.createDirectories(parent);
@@ -97,7 +109,7 @@ public final class SmbArchivalWorkflow {
         try {
             Set<String> fileNames = archiveManifest.entries().stream().map(entry -> entry.name().replace('\\', '/'))
                     .collect(java.util.stream.Collectors.toUnmodifiableSet());
-            ArchiveResult created = ZipArchives.create(archiveManifest, temporary, compressionLevel, update ->
+            ArchiveResult created = ZipArchives.create(archiveManifest, temporary, compressionLevel, operationLimits, update ->
                     notifyFileProgress(fileNames, progress, update));
             if (operationSettings.deleteLocalAfterUpload() && operationSettings.effectiveOwnershipEnabled()
                     && operationSettings.verification() == VerificationPolicy.SHA256) {
@@ -231,7 +243,8 @@ public final class SmbArchivalWorkflow {
 
     /** Streams a ZIP to SMB without creating or replacing FTB's assigned local archive path. */
     private long createRemoteOnlyArchive(SmbAddonSettings operationSettings, Path destination, ArchiveManifest manifest,
-                                        int compressionLevel, Consumer<String> progress, Consumer<String> log)
+                                        int compressionLevel, ExtractionLimits operationLimits,
+                                        Consumer<String> progress, Consumer<String> log)
             throws IOException {
         String ownerId = operationSettings.validateRemoteOnlyConfiguration();
         RetentionPolicy policy = operationSettings.retentionPolicy();
@@ -240,7 +253,7 @@ public final class SmbArchivalWorkflow {
         requireAssignedArchiveAbsent(destination);
         SmbConfiguration smbConfiguration = operationSettings.toSmbConfiguration(environment);
         RemotePath remote = operationSettings.remotePath(destination.getFileName().toString());
-        var backupOptions = operationSettings.backupOptions(compressionLevel);
+        var backupOptions = new BackupOptions(compressionLevel, operationSettings.verification(), operationLimits);
         Set<String> fileNames = manifest.entries().stream().map(entry -> entry.name().replace('\\', '/'))
                 .collect(java.util.stream.Collectors.toUnmodifiableSet());
 
@@ -337,6 +350,7 @@ public final class SmbArchivalWorkflow {
     }
 
     private static String safeFailureType(Exception failure) {
+        if (failure instanceof ArchiveLimitException limitFailure) return limitFailure.getMessage();
         return failure instanceof StorageException storageFailure
                 ? "storage " + storageFailure.kind().name().toLowerCase(java.util.Locale.ROOT)
                 : failure.getClass().getSimpleName();

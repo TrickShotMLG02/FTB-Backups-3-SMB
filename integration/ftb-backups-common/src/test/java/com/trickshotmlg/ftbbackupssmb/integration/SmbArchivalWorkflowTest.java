@@ -2,6 +2,7 @@ package com.trickshotmlg.ftbbackupssmb.integration;
 
 import com.trickshotmlg.ftbbackupssmb.archival.ArchiveEntry;
 import com.trickshotmlg.ftbbackupssmb.archival.ArchiveManifest;
+import com.trickshotmlg.ftbbackupssmb.archival.ExtractionLimits;
 import com.trickshotmlg.ftbbackupssmb.archival.ZipArchives;
 import com.trickshotmlg.ftbbackupssmb.backup.VerificationPolicy;
 import com.trickshotmlg.ftbbackupssmb.smb.SmbConfiguration;
@@ -79,6 +80,49 @@ class SmbArchivalWorkflowTest {
         assertEquals(3, storage.closeCalls, "publication, ownership, and current managed verification use separately closed handles");
         assertTrue(storage.files().stream().noneMatch(name -> name.endsWith(".part")));
         assertTrue(logs.stream().anyMatch(line -> line.contains("delete_local_after_upload has no effect")));
+    }
+
+    @Test
+    void remoteOnlyLimitViolationDoesNotPublishRegisterOwnershipOrRunRetention() throws Exception {
+        LocalStorage storage=openLocalStorage(temp.resolve("remote-only-limit"));
+        SmbAddonSettings settings=remoteOnlySettings(true,1,false);
+        Path priorSource=Files.writeString(temp.resolve("limit-prior-source"),"prior intact");
+        SmbArchivalWorkflow ordinary=workflow(()->settings,key->"test-password",config->storage);
+        ordinary.createArchive(temp.resolve("prior-local/prior.zip"),new MapBuilder().add(priorSource,"world/data.txt").values(),5,null,null);
+        byte[] priorBytes=Files.readAllBytes(storage.file("prior.zip"));
+        var priorOwner=new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage,RemotePath.of(""),"remote-owner")
+                .read(RemotePath.of("prior.zip")).orElseThrow();
+        Path oversized=Files.write(temp.resolve("limit-oversized-source"),new byte[5]);
+        SmbArchivalWorkflow limited=new SmbArchivalWorkflow(()->settings,key->"test-password",config->storage,()->null,
+                ()->new ExtractionLimits(1,4,10));
+        Path assigned=temp.resolve("limited-local/limited.zip");
+        List<String> diagnostics=new ArrayList<>();
+        IOException failure=assertThrows(IOException.class,()->limited.createArchive(assigned,
+                new MapBuilder().add(oversized,"world/data.bin").values(),5,null,diagnostics::add));
+        assertTrue(failure.getMessage().contains("entry uncompressed byte limit"));
+        assertFalse(Files.exists(assigned));
+        assertFalse(storage.exists(RemotePath.of("limited.zip")));
+        assertArrayEquals(priorBytes,Files.readAllBytes(storage.file("prior.zip")));
+        assertEquals(priorOwner,new com.trickshotmlg.ftbbackupssmb.backup.BackupOwnershipStore(storage,RemotePath.of(""),"remote-owner")
+                .read(RemotePath.of("prior.zip")).orElseThrow());
+        assertTrue(storage.files().stream().noneMatch(name->name.endsWith(".part")));
+        assertTrue(diagnostics.stream().noneMatch(line->line.contains("TEST_PASSWORD")));
+    }
+
+    @Test
+    void localFirstLimitViolationFailsBeforeFinalizingOrPublishingTheManagedArchive() throws Exception {
+        LocalStorage storage=openLocalStorage(temp.resolve("local-first-limit"));
+        SmbAddonSettings settings=settings(true,VerificationPolicy.SHA256);
+        Path oversized=Files.write(temp.resolve("local-first-oversized-source"),new byte[5]);
+        SmbArchivalWorkflow limited=new SmbArchivalWorkflow(()->settings,key->"test-password",config->storage,()->null,
+                ()->new ExtractionLimits(1,4,10));
+        Path assigned=temp.resolve("local-limit/local.zip");
+        IOException failure=assertThrows(IOException.class,()->limited.createArchive(assigned,
+                new MapBuilder().add(oversized,"world/data.bin").values(),5,null,null));
+        assertTrue(failure.getMessage().contains("entry uncompressed byte limit"));
+        assertFalse(Files.exists(assigned));
+        try(var entries=Files.list(assigned.getParent())){assertFalse(entries.anyMatch(path->path.getFileName().toString().endsWith(".part")));}
+        assertTrue(storage.files().isEmpty());
     }
 
     @Test
