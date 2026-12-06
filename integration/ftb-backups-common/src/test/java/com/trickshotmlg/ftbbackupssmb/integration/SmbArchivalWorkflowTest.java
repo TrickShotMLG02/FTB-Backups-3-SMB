@@ -160,6 +160,29 @@ class SmbArchivalWorkflowTest {
     }
 
     @Test
+    void retentionCandidateFailureWithStorageCloseFailurePreservesCurrentLocalArchive() throws Exception {
+        LocalStorage storage = openLocalStorage(temp.resolve("older-retention-close-failure-remote"));
+        Path olderSource = Files.writeString(temp.resolve("older-retention-close-source.txt"), "older backup");
+        Path currentSource = Files.writeString(temp.resolve("current-retention-close-source.txt"), "current backup");
+        SmbArchivalWorkflow initialWorkflow = workflow(
+                () -> deletionWithRetentionSettings("workflow-test", 5), key -> "test-password", config -> storage);
+        initialWorkflow.createArchive(temp.resolve("retention-close-backups/older.zip"),
+                new MapBuilder().add(olderSource, "world/data.txt").values(), 5, null, null);
+
+        storage.failDeleteName = "older.zip";
+        storage.failCloseOnCall = 6; // Current publication #4, ownership #5, retention #6.
+        Path currentLocal = temp.resolve("retention-close-backups/current.zip");
+        SmbAddonSettings oneBackupPolicy = deletionWithRetentionSettings("workflow-test", 1);
+        SmbArchivalWorkflow currentWorkflow = workflow(() -> oneBackupPolicy, key -> "test-password", config -> storage);
+
+        currentWorkflow.createArchive(currentLocal, new MapBuilder().add(currentSource, "world/data.txt").values(), 5, null, null);
+
+        assertTrue(Files.isRegularFile(currentLocal), "suppressed storage closure failure makes current safety uncertain");
+        assertTrue(storage.exists(RemotePath.of("current.zip")));
+        assertTrue(storage.exists(RemotePath.of("older.zip")));
+    }
+
+    @Test
     void retentionDisabledKeepsLegacyUnmanagedPublicationAndLocalDeletionBehavior() throws Exception {
         LocalStorage storage = openLocalStorage(temp.resolve("retention-disabled-remote"));
         Path source = Files.writeString(temp.resolve("retention-disabled-source.txt"), "legacy behavior");
